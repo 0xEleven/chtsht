@@ -1,0 +1,903 @@
+use crate::core::models::LiveSearchResult;
+use crate::core::search::rrf_scores;
+use crate::error::Result;
+use reqwest::Client;
+use scraper::{Html, Selector};
+use serde::Deserialize;
+use std::collections::{HashMap, VecDeque};
+use std::sync::OnceLock;
+use tokio::sync::{Mutex, OnceCell};
+use tracing::debug;
+use url::Url;
+
+const ZEROXDF_BASE_URL: &str = "https://0xdf.gitlab.io";
+const LIVE_CACHE_CAPACITY: usize = 64;
+
+type LiveQueryCache = Mutex<VecDeque<(String, Vec<LiveSearchResult>)>>;
+
+fn live_query_cache() -> &'static LiveQueryCache {
+    static CACHE: OnceLock<LiveQueryCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(LIVE_CACHE_CAPACITY)))
+}
+
+/// Cached metadata for a single post or cheatsheet parsed from `https://0xdf.gitlab.io/`.
+#[derive(Debug, Clone)]
+struct ZeroXdfEntry {
+    title: String,
+    title_lower: String,
+    url: String,
+    date: String,
+    tags: Vec<String>,
+    summary: String,
+    summary_lower: String,
+    is_cheatsheet: bool,
+}
+
+static ZEROXDF_INDEX: OnceCell<Vec<ZeroXdfEntry>> = OnceCell::const_new();
+
+/// Perform on-demand real-time search across 0xdf (HTB writeups + cheatsheets),
+/// Wikipedia, Google (Custom Search API when configured + public Google News RSS),
+/// DuckDuckGo HTML, and GitHub repositories — fused via Reciprocal Rank Fusion (RRF)
+/// with an LRU query cache.
+///
+/// Prefix a query with `0xdf ` or `wiki ` to restrict live search to that source.
+pub async fn live_web_search(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<LiveSearchResult>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let cache_key = format!("{}|{}", trimmed.to_ascii_lowercase(), limit);
+    {
+        let cache = live_query_cache().lock().await;
+        if let Some((_, cached)) = cache.iter().find(|(k, _)| k == &cache_key) {
+            return Ok(cached.clone());
+        }
+    }
+
+    if let Some(rest) = strip_0xdf_prefix(trimmed) {
+        if rest.is_empty() {
+            return Ok(Vec::new());
+        }
+        let res = search_0xdf(client, rest, limit).await?;
+        cache_live_results(cache_key, &res).await;
+        return Ok(res);
+    }
+
+    if let Some(rest) = strip_wiki_prefix(trimmed) {
+        if rest.is_empty() {
+            return Ok(Vec::new());
+        }
+        let res = search_wikipedia(client, rest, limit).await?;
+        cache_live_results(cache_key, &res).await;
+        return Ok(res);
+    }
+
+    let oxdf_limit = (limit / 2).clamp(4, 8);
+    let (oxdf_res, wiki_res, google_res, ddg_res, gh_res) = tokio::join!(
+        search_0xdf(client, trimmed, oxdf_limit),
+        search_wikipedia(client, trimmed, limit.min(6)),
+        search_google(client, trimmed, limit.min(6)),
+        search_duckduckgo_html(client, trimmed, limit),
+        search_github_repos(client, trimmed, limit.min(6))
+    );
+
+    let oxdf_items = match oxdf_res {
+        Ok(items) => items,
+        Err(err) => {
+            debug!(error = %err, "0xdf live search failed");
+            Vec::new()
+        }
+    };
+    let wiki_items = match wiki_res {
+        Ok(items) => items,
+        Err(err) => {
+            debug!(error = %err, "Wikipedia live search failed");
+            Vec::new()
+        }
+    };
+    let google_items = match google_res {
+        Ok(items) => items,
+        Err(err) => {
+            debug!(error = %err, "Google live search failed");
+            Vec::new()
+        }
+    };
+    let ddg_items = match ddg_res {
+        Ok(items) => items,
+        Err(err) => {
+            debug!(error = %err, "DuckDuckGo live search failed");
+            Vec::new()
+        }
+    };
+    let gh_items = match gh_res {
+        Ok(items) => items,
+        Err(err) => {
+            debug!(error = %err, "GitHub live search failed");
+            Vec::new()
+        }
+    };
+
+    let combined = fuse_live_results_rrf(
+        oxdf_items,
+        wiki_items,
+        google_items,
+        ddg_items,
+        gh_items,
+        limit,
+    );
+    cache_live_results(cache_key, &combined).await;
+    Ok(combined)
+}
+
+fn strip_wiki_prefix(query: &str) -> Option<&str> {
+    let lower = query.to_ascii_lowercase();
+    if lower.starts_with("wiki ") || lower.starts_with("wiki:") {
+        Some(query[5..].trim())
+    } else if lower.starts_with("wikipedia ") || lower.starts_with("wikipedia:") {
+        Some(query[10..].trim())
+    } else {
+        None
+    }
+}
+
+async fn cache_live_results(key: String, results: &[LiveSearchResult]) {
+    if results.is_empty() {
+        return;
+    }
+    let mut cache = live_query_cache().lock().await;
+    if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
+        cache.remove(pos);
+    }
+    if cache.len() >= LIVE_CACHE_CAPACITY {
+        cache.pop_front();
+    }
+    cache.push_back((key, results.to_vec()));
+}
+
+/// Fuse multi-engine web results with Reciprocal Rank Fusion (RRF, k=60) + domain authority boost.
+fn fuse_live_results_rrf(
+    oxdf: Vec<LiveSearchResult>,
+    wiki: Vec<LiveSearchResult>,
+    google: Vec<LiveSearchResult>,
+    ddg: Vec<LiveSearchResult>,
+    gh: Vec<LiveSearchResult>,
+    limit: usize,
+) -> Vec<LiveSearchResult> {
+    let oxdf_keys: Vec<String> = oxdf.iter().map(|r| canonical_url_key(&r.url)).collect();
+    let wiki_keys: Vec<String> = wiki.iter().map(|r| canonical_url_key(&r.url)).collect();
+    let google_keys: Vec<String> = google.iter().map(|r| canonical_url_key(&r.url)).collect();
+    let ddg_keys: Vec<String> = ddg.iter().map(|r| canonical_url_key(&r.url)).collect();
+    let gh_keys: Vec<String> = gh.iter().map(|r| canonical_url_key(&r.url)).collect();
+
+    let fused = rrf_scores(&[
+        (&oxdf_keys, 1.50),
+        (&wiki_keys, 1.40),
+        (&ddg_keys, 1.30),
+        (&google_keys, 1.20),
+        (&gh_keys, 1.05),
+    ]);
+
+    let mut by_key: HashMap<String, LiveSearchResult> = HashMap::new();
+    for item in oxdf.into_iter().chain(wiki).chain(ddg).chain(google).chain(gh) {
+        let key = canonical_url_key(&item.url);
+        by_key.entry(key).or_insert(item);
+    }
+
+    let mut ranked: Vec<(f64, LiveSearchResult)> = by_key
+        .into_iter()
+        .map(|(key, item)| {
+            let base = fused.get(&key).copied().unwrap_or(0.0);
+            let boost = domain_authority_boost(&item.url);
+            (base * boost, item)
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    ranked.into_iter().take(limit).map(|(_, r)| r).collect()
+}
+
+#[derive(Debug, Deserialize)]
+struct WikiSearchEnvelope {
+    query: Option<WikiSearchQuery>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WikiSearchQuery {
+    #[serde(default)]
+    search: Vec<WikiSearchItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WikiSearchItem {
+    title: String,
+    #[serde(default)]
+    snippet: String,
+}
+
+/// Query Wikipedia's official MediaWiki JSON search API (fast, reliable, zero-CAPTCHA).
+async fn search_wikipedia(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<LiveSearchResult>> {
+    let mut url = Url::parse("https://en.wikipedia.org/w/api.php")?;
+    url.query_pairs_mut()
+        .append_pair("action", "query")
+        .append_pair("list", "search")
+        .append_pair("srsearch", query)
+        .append_pair("srlimit", &limit.clamp(1, 10).to_string())
+        .append_pair("format", "json")
+        .append_pair("utf8", "1");
+
+    let text = client
+        .get(url)
+        .header("Accept", "application/json")
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+
+    Ok(parse_wikipedia_json(&text))
+}
+
+fn parse_wikipedia_json(json_str: &str) -> Vec<LiveSearchResult> {
+    let Ok(parsed) = serde_json::from_str::<WikiSearchEnvelope>(json_str) else {
+        return Vec::new();
+    };
+    let Some(query) = parsed.query else {
+        return Vec::new();
+    };
+
+    query
+        .search
+        .into_iter()
+        .map(|item| {
+            let slug = item.title.replace(' ', "_");
+            let article_url = format!("https://en.wikipedia.org/wiki/{slug}");
+            let clean_snip = strip_html_tags(&item.snippet);
+            LiveSearchResult {
+                title: item.title,
+                url: article_url,
+                snippet: if clean_snip.is_empty() {
+                    "Wikipedia technical encyclopedia article".to_string()
+                } else {
+                    truncate_chars(&clean_snip, 180)
+                },
+                source: "Wikipedia".to_string(),
+            }
+        })
+        .collect()
+}
+
+fn strip_html_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    collapse_ws(
+        &out.replace("&quot;", "\"")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&#039;", "'"),
+    )
+}
+
+fn canonical_url_key(url: &str) -> String {
+    url.trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn domain_authority_boost(url: &str) -> f64 {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("0xdf.gitlab.io")
+        || lower.contains("hacktricks")
+        || lower.contains("owasp.org")
+        || lower.contains("portswigger.net")
+        || lower.contains("thehacker.recipes")
+        || lower.contains("gtfobins")
+        || lower.contains("lolbas-project")
+        || lower.contains("ired.team")
+    {
+        1.25
+    } else if lower.contains("en.wikipedia.org")
+        || lower.contains("github.com")
+        || lower.contains("nvd.nist.gov")
+        || lower.contains("attack.mitre.org")
+        || lower.contains("synacktiv.com")
+        || lower.contains("trailofbits.com")
+        || lower.contains("projectdiscovery.io")
+    {
+        1.15
+    } else {
+        1.0
+    }
+}
+
+/// Query Google Programmable Search JSON API if `GOOGLE_API_KEY` + `GOOGLE_CSE_ID` are set,
+/// otherwise query Google's public CAPTCHA-free Google News RSS search endpoint.
+async fn search_google(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<LiveSearchResult>> {
+    if let (Ok(api_key), Ok(cse_id)) = (
+        std::env::var("GOOGLE_API_KEY"),
+        std::env::var("GOOGLE_CSE_ID"),
+    ) {
+        if !api_key.trim().is_empty() && !cse_id.trim().is_empty() {
+            if let Ok(items) =
+                search_google_custom_api(client, query, &api_key, &cse_id, limit).await
+            {
+                if !items.is_empty() {
+                    return Ok(items);
+                }
+            }
+        }
+    }
+
+    search_google_news_rss(client, query, limit).await
+}
+
+#[derive(Debug, Deserialize)]
+struct GoogleCseResponse {
+    #[serde(default)]
+    items: Vec<GoogleCseItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoogleCseItem {
+    title: Option<String>,
+    link: Option<String>,
+    snippet: Option<String>,
+}
+
+async fn search_google_custom_api(
+    client: &Client,
+    query: &str,
+    api_key: &str,
+    cse_id: &str,
+    limit: usize,
+) -> Result<Vec<LiveSearchResult>> {
+    let mut url = Url::parse("https://www.googleapis.com/customsearch/v1")?;
+    url.query_pairs_mut()
+        .append_pair("key", api_key)
+        .append_pair("cx", cse_id)
+        .append_pair("q", query)
+        .append_pair("num", &limit.clamp(1, 10).to_string());
+
+    let text = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let parsed: GoogleCseResponse = serde_json::from_str(&text)?;
+    let out = parsed
+        .items
+        .into_iter()
+        .filter_map(|item| {
+            let title = item.title?.trim().to_string();
+            let link = item.link?.trim().to_string();
+            if title.is_empty() || link.is_empty() {
+                return None;
+            }
+            Some(LiveSearchResult {
+                title,
+                url: link,
+                snippet: collapse_ws(&item.snippet.unwrap_or_default()),
+                source: "Google".to_string(),
+            })
+        })
+        .collect();
+    Ok(out)
+}
+
+async fn search_google_news_rss(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<LiveSearchResult>> {
+    let mut url = Url::parse("https://news.google.com/rss/search")?;
+    url.query_pairs_mut()
+        .append_pair("q", query)
+        .append_pair("hl", "en-US")
+        .append_pair("gl", "US")
+        .append_pair("ceid", "US:en");
+
+    let bytes = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+
+    let feed = feed_rs::parser::parse(bytes.as_ref())?;
+    let mut out = Vec::new();
+    for entry in feed.entries.into_iter().take(limit) {
+        let title = entry
+            .title
+            .as_ref()
+            .map(|t| collapse_ws(&t.content))
+            .unwrap_or_default();
+        let link = entry
+            .links
+            .first()
+            .map(|l| l.href.clone())
+            .unwrap_or_default();
+        if title.is_empty() || link.is_empty() {
+            continue;
+        }
+        let pub_date = entry
+            .published
+            .map(|d| d.format("%b %d, %Y").to_string())
+            .unwrap_or_default();
+        let snippet = if pub_date.is_empty() {
+            "Google real-time result".to_string()
+        } else {
+            format!("Published {pub_date} — Google real-time result")
+        };
+        out.push(LiveSearchResult {
+            title,
+            url: link,
+            snippet,
+            source: "Google".to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn strip_0xdf_prefix(query: &str) -> Option<&str> {
+    let lower = query.to_ascii_lowercase();
+    if lower.starts_with("0xdf ") || lower.starts_with("0xdf:") {
+        Some(query[5..].trim())
+    } else {
+        None
+    }
+}
+
+/// Fetch & cache the 0xdf post/cheatsheet index once per process, then rank entries in memory.
+async fn search_0xdf(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<LiveSearchResult>> {
+    let entries = ZEROXDF_INDEX
+        .get_or_try_init(|| fetch_0xdf_index(client))
+        .await?;
+    Ok(rank_0xdf_entries(entries, query, limit))
+}
+
+async fn fetch_0xdf_index(client: &Client) -> Result<Vec<ZeroXdfEntry>> {
+    let html = client
+        .get(format!("{ZEROXDF_BASE_URL}/"))
+        .header("Accept", "text/html,application/xhtml+xml")
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    Ok(parse_0xdf_homepage(&html))
+}
+
+fn parse_0xdf_homepage(html: &str) -> Vec<ZeroXdfEntry> {
+    let doc = Html::parse_document(html);
+    let Ok(li_sel) = Selector::parse("li.post-list-li") else {
+        return Vec::new();
+    };
+    let Ok(link_sel) = Selector::parse("a.post-link") else {
+        return Vec::new();
+    };
+    let Ok(meta_sel) = Selector::parse("span.post-meta") else {
+        return Vec::new();
+    };
+    let Ok(tag_sel) = Selector::parse("a.post-tag") else {
+        return Vec::new();
+    };
+    let Ok(para_sel) = Selector::parse("div.post-details p") else {
+        return Vec::new();
+    };
+
+    let mut entries = Vec::new();
+    for item in doc.select(&li_sel) {
+        let Some(link) = item.select(&link_sel).next() else {
+            continue;
+        };
+        let Some(raw_href) = link.value().attr("href") else {
+            continue;
+        };
+        let title = collapse_ws(&link.text().collect::<Vec<_>>().join(" "));
+        if title.is_empty() {
+            continue;
+        }
+        let url = if raw_href.starts_with("http://") || raw_href.starts_with("https://") {
+            raw_href.to_string()
+        } else {
+            format!("{ZEROXDF_BASE_URL}/{}", raw_href.trim_start_matches('/'))
+        };
+        let date = item
+            .select(&meta_sel)
+            .next()
+            .map(|el| collapse_ws(&el.text().collect::<Vec<_>>().join(" ")))
+            .unwrap_or_default();
+        let tags: Vec<String> = item
+            .select(&tag_sel)
+            .map(|el| {
+                collapse_ws(&el.text().collect::<Vec<_>>().join(" ")).to_ascii_lowercase()
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        let summary = item
+            .select(&para_sel)
+            .map(|el| collapse_ws(&el.text().collect::<Vec<_>>().join(" ")))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let is_cheatsheet = raw_href.contains("/cheatsheets/");
+        entries.push(ZeroXdfEntry {
+            title_lower: title.to_ascii_lowercase(),
+            summary_lower: summary.to_ascii_lowercase(),
+            title,
+            url,
+            date,
+            tags,
+            summary,
+            is_cheatsheet,
+        });
+    }
+
+    entries
+}
+
+fn rank_0xdf_entries(
+    entries: &[ZeroXdfEntry],
+    query: &str,
+    limit: usize,
+) -> Vec<LiveSearchResult> {
+    let query_lower = query.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = query_lower
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+
+    let mut scored_all: Vec<(u32, usize, &ZeroXdfEntry)> = Vec::new();
+    let mut scored_partial: Vec<(u32, usize, &ZeroXdfEntry)> = Vec::new();
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let mut score = 0u32;
+        let mut matched_tokens = 0usize;
+
+        if entry.title_lower.contains(&query_lower) {
+            score += 40;
+        }
+
+        for tok in &tokens {
+            let mut tok_matched = false;
+
+            if entry.title_lower.contains(tok) {
+                score += 14;
+                if entry
+                    .title_lower
+                    .split(|c: char| !c.is_alphanumeric() && c != '-')
+                    .any(|w| w == *tok)
+                {
+                    score += 8;
+                }
+                tok_matched = true;
+            }
+
+            if entry.tags.iter().any(|tag| tag == tok) {
+                score += 12;
+                tok_matched = true;
+            } else if entry.tags.iter().any(|tag| tag.contains(tok)) {
+                score += 6;
+                tok_matched = true;
+            }
+
+            if entry.summary_lower.contains(tok) {
+                score += 3;
+                tok_matched = true;
+            }
+
+            if tok_matched {
+                matched_tokens += 1;
+            }
+        }
+
+        if matched_tokens == 0 {
+            continue;
+        }
+
+        if entry.is_cheatsheet {
+            score += 5;
+        }
+
+        if matched_tokens == tokens.len() {
+            scored_all.push((score, idx, entry));
+        } else {
+            scored_partial.push((score, idx, entry));
+        }
+    }
+
+    let mut chosen = if !scored_all.is_empty() {
+        scored_all
+    } else {
+        scored_partial
+    };
+
+    // Higher score first; tie-break by recency (lower homepage index = newer post)
+    chosen.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    chosen
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, entry)| {
+            let title = if entry.date.is_empty() {
+                entry.title.clone()
+            } else {
+                format!("{} ({})", entry.title, entry.date)
+            };
+            let snippet = if !entry.summary.is_empty() {
+                truncate_chars(&entry.summary, 180)
+            } else if !entry.tags.is_empty() {
+                format!("Tags: {}", entry.tags.iter().take(10).cloned().collect::<Vec<_>>().join(", "))
+            } else {
+                "0xdf writeup / cheatsheet".to_string()
+            };
+            LiveSearchResult {
+                title,
+                url: entry.url.clone(),
+                snippet,
+                source: "0xdf".to_string(),
+            }
+        })
+        .collect()
+}
+
+fn collapse_ws(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{cut}…")
+    }
+}
+
+async fn search_duckduckgo_html(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<LiveSearchResult>> {
+    let mut url = Url::parse("https://html.duckduckgo.com/html/")?;
+    url.query_pairs_mut().append_pair("q", query);
+
+    let html = client
+        .get(url)
+        .header("Accept", "text/html,application/xhtml+xml")
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+
+    Ok(parse_duckduckgo_results(&html, limit))
+}
+
+fn parse_duckduckgo_results(html: &str, limit: usize) -> Vec<LiveSearchResult> {
+    let doc = Html::parse_document(html);
+    let Ok(result_sel) = Selector::parse(".result") else {
+        return Vec::new();
+    };
+    let Ok(link_sel) = Selector::parse("a.result__a") else {
+        return Vec::new();
+    };
+    let Ok(snippet_sel) = Selector::parse(".result__snippet") else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for node in doc.select(&result_sel) {
+        if out.len() >= limit {
+            break;
+        }
+        let Some(link) = node.select(&link_sel).next() else {
+            continue;
+        };
+        let title = link
+            .text()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let Some(raw_href) = link.value().attr("href") else {
+            continue;
+        };
+        let Some(resolved_url) = unwrap_ddg_url(raw_href) else {
+            continue;
+        };
+
+        let snippet = node
+            .select(&snippet_sel)
+            .next()
+            .map(|el| {
+                el.text()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+
+        if !title.is_empty() {
+            out.push(LiveSearchResult {
+                title,
+                url: resolved_url,
+                snippet,
+                source: "DuckDuckGo".to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn unwrap_ddg_url(raw_href: &str) -> Option<String> {
+    let full = if raw_href.starts_with("//") {
+        format!("https:{raw_href}")
+    } else if raw_href.starts_with('/') {
+        format!("https://duckduckgo.com{raw_href}")
+    } else {
+        raw_href.to_string()
+    };
+
+    let parsed = Url::parse(&full).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k == "uddg" && (v.starts_with("http://") || v.starts_with("https://")) {
+            return Some(v.into_owned());
+        }
+    }
+
+    if matches!(parsed.scheme(), "http" | "https") {
+        Some(parsed.to_string())
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRepoSearchResponse {
+    #[serde(default)]
+    items: Vec<GitHubRepoItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRepoItem {
+    full_name: String,
+    html_url: String,
+    description: Option<String>,
+    stargazers_count: Option<u64>,
+}
+
+async fn search_github_repos(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<LiveSearchResult>> {
+    let mut url = Url::parse("https://api.github.com/search/repositories")?;
+    url.query_pairs_mut()
+        .append_pair("q", query)
+        .append_pair("sort", "stars")
+        .append_pair("per_page", &limit.to_string());
+
+    let resp = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+
+    let parsed: GitHubRepoSearchResponse = serde_json::from_str(&resp)?;
+    let results = parsed
+        .items
+        .into_iter()
+        .map(|item| {
+            let stars = item.stargazers_count.unwrap_or(0);
+            let desc = item
+                .description
+                .unwrap_or_else(|| "GitHub repository".to_string());
+            LiveSearchResult {
+                title: format!("{} (★ {})", item.full_name, stars),
+                url: item.html_url,
+                snippet: desc,
+                source: "GitHub".to_string(),
+            }
+        })
+        .collect();
+    Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unwraps_duckduckgo_redirect_urls() {
+        let raw = "//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdocs&rut=abc";
+        assert_eq!(
+            unwrap_ddg_url(raw).as_deref(),
+            Some("https://example.com/docs")
+        );
+    }
+
+    #[test]
+    fn parses_and_ranks_0xdf_posts_and_cheatsheets() {
+        let html = r#"
+        <ul class="post-list">
+          <li class="post-list-li">
+            <span class="post-meta">Dec 5, 2026</span>
+            <h3 class="post-list-h3"><a class="post-link" href="/2026/12/05/htb-bedside.html">HTB: Bedside</a></h3>
+            <div class="post-details visible">
+              <span class="tag-list"><a href="/tags#hackthebox" class="post-tag">hackthebox</a> <a href="/tags#pytorch" class="post-tag">pytorch</a></span>
+              <p>Exploits pdfminer.six deserialization and a PyTorch checkpoint.</p>
+            </div>
+          </li>
+          <li class="post-list-li">
+            <span class="post-meta">Nov 24, 2026</span>
+            <h3 class="post-list-h3"><a class="post-link" href="/cheatsheets/ldap-enum">LDAP Enumeration Cheatsheet</a></h3>
+            <div class="post-details visible">
+              <span class="tag-list"><a href="/tags#ldap" class="post-tag">ldap</a> <a href="/tags#kerberoast" class="post-tag">kerberoast</a> <a href="/tags#adcs" class="post-tag">adcs</a></span>
+              <p>Active Directory LDAP enumeration checklist with NetExec and bloodyAD.</p>
+            </div>
+          </li>
+        </ul>
+        "#;
+
+        let entries = parse_0xdf_homepage(html);
+        assert_eq!(entries.len(), 2);
+
+        let ldap_hits = rank_0xdf_entries(&entries, "ldap kerberoast", 5);
+        assert_eq!(ldap_hits.len(), 1);
+        assert_eq!(ldap_hits[0].source, "0xdf");
+        assert!(ldap_hits[0].url.ends_with("/cheatsheets/ldap-enum"));
+
+        let bedside_hits = rank_0xdf_entries(&entries, "pytorch", 5);
+        assert_eq!(bedside_hits.len(), 1);
+        assert!(bedside_hits[0].title.contains("Bedside"));
+    }
+
+    #[test]
+    fn parses_wikipedia_search_json() {
+        let json = r#"{"query":{"search":[{"title":"Kerberos (protocol)","snippet":"<span class=\"searchmatch\">Kerberos</span> is a computer-network authentication protocol."}]}}"#;
+        let hits = parse_wikipedia_json(json);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source, "Wikipedia");
+        assert_eq!(hits[0].url, "https://en.wikipedia.org/wiki/Kerberos_(protocol)");
+        assert!(hits[0].snippet.contains("Kerberos is a computer-network"));
+    }
+}

@@ -1,0 +1,93 @@
+# chtsht
+
+A fast, calm, offline-first CLI & TUI cybersecurity knowledge engine, technique handbook, command launcher, and real-time search reader built in Rust.
+
+## Highlights
+
+- **44,000+ offline guides, techniques, commands & CTF writeups** indexed into bundled SQLite FTS5 (`Okapi BM25F` + `Damerau-Levenshtein` typo tolerance + `Reciprocal Rank Fusion`).
+- **Technique + Tool + Documentation sources out of the box:**
+  - **Techniques & Handbooks:** MITRE ATT&CK Enterprise, HackTricks, HackTricks Cloud, PayloadsAllTheThings, InternalAllTheThings, The Hacker Recipes, OWASP WSTG / CheatSheetSeries / API Security / MASTG, Trail of Bits Testing Handbook, ir0nstone Cybersec Notes, RedTeaming Tactics (ired.team), Atomic Red Team, PortSwigger Academy.
+  - **Commands & Living-off-the-Land:** `arsenal-ng` (254 tools / 3,000+ commands with `{{arg|default}}` auto-fill), GTFOBins, LOLBAS, LOOBins, LOLDrivers, HijackLibs, WADComs.
+  - **CTF & Learning Platforms:** `ctfsearch.com` dataset (`year:` / `type:` filtering across 25,000+ CTFtime writeups), CryptoHack CryptoBook, pwn.college Dojos, CTF-Wiki, Nightmare, how2heap, Crypton, 0xdf cheatsheets & HTB writeups.
+  - **Developer & CLI Docs:** Devhints, Pure Bash Bible, tldr-pages, cheat/cheatsheets, The Book of Secret Knowledge.
+- **Real-Time Live Web Search + Auto-Indexing:** Debounced live queries across **0xdf**, **Wikipedia**, **Google** (News RSS out of the box + optional Google Custom Search API via `GOOGLE_API_KEY` & `GOOGLE_CSE_ID`), **DuckDuckGo**, and **GitHub**, fused with RRF and cached in an LRU cache. Opening any live hit fetches clean Markdown and auto-indexes it offline.
+- **ADHD-Friendly, Low-Clutter TUI:**
+  - Google-style centered Home search screen with silent background sync (6h cooldown + `--offline` mode).
+  - **Zen Focus Mode (`f`)**: hides sidebars and centers prose in a calm 98-column reading view.
+  - **4 eye-friendly CLI themes (`T`)**: Tokyo Night, Catppuccin Mocha, Gruvbox Dark, Nord.
+  - **Full mouse controls**: click any code block to copy with variable substitution, click any reference (`↗`) to open in browser (right-click to fetch inside `chtsht`), click chips/topics/results/outline/bookmarks, hover-aware scrolling.
+  - **In-document search (`Ctrl+F`, `n`/`N`)**, **Document Outline (`t`)**, **Bookmarks (`b`/`B`)**, and **Built-in Help (`?`)**.
+- **Fast Deep Git Sync:** Full deep blobless clones (`--filter=blob:none`, skipping binary/media bloat) + 54-byte Git Protocol v2 `ls-refs HEAD` pre-check so up-to-date repos spawn zero `git` processes.
+
+## Installation
+
+```bash
+git clone https://github.com/0xEleven/chtsht.git
+cd chtsht
+cargo build --release
+install -m 755 target/release/chtsht ~/.local/bin/chtsht
+```
+
+## Quick Start
+
+```bash
+# Launch the interactive TUI (auto-initializes ~/.config/chtsht)
+chtsht
+
+# Pure offline mode (labs / exams / air-gapped environments)
+chtsht --offline
+
+# Sync all configured sources (or a single category/repo)
+chtsht sync
+chtsht sync --category techniques
+chtsht sync --repo arsenal-ng
+
+# Crawl configured RSS/sitemap sources (0xdf cheatsheets, CTFtime, PortSwigger)
+chtsht crawl --source 0xdf-cheatsheets
+
+# Search or print guides directly from the CLI
+chtsht search "sqli"
+chtsht search "cat:ctf-writeups year:2024 type:pwn heap"
+chtsht search --web "wiki kerberos"
+chtsht show "kerberoast"
+
+# Diagnostics & database maintenance
+chtsht sources list
+chtsht sources merge-defaults
+chtsht doctor
+chtsht db optimize
+```
+
+## Keybindings & Mouse Controls
+
+| Input | Action |
+|---|---|
+| `/` | Focus search bar |
+| `H` / `Esc` | Return to centered Home search |
+| `f` | Toggle Zen Focus reader (centered column) |
+| `Ctrl+F`, `n` / `N` | Search inside active document (next / previous match) |
+| `t` | Open Document Outline (jump to heading) |
+| `y` / **Click code block** | Copy command with `vars.toml` & `{{arg\|default}}` filled |
+| `o` / **Click link (`↗`)** | Open reference in browser (**Right-click** fetches in-app) |
+| `b` / `B` | Toggle bookmark / Open Bookmarks |
+| `v` | Edit runtime variables (`HOST`, `LHOST`, `USER`, `DOMAIN`, …) |
+| `Ctrl+G` | Dedicated live web search (`wiki <q>` or `0xdf <q>` to scope) |
+| `T` | Cycle CLI theme (Tokyo Night / Catppuccin / Gruvbox / Nord) |
+| `S` / `C` / `w` | Sync repos / Crawl feeds / Fetch URL |
+| `?` | Show built-in shortcuts & search operators |
+
+## Search Operators
+
+- `cat:<category>` — filter by category (`techniques`, `hacktricks`, `web`, `ad`, `privesc`, `commands`, `ctf-writeups`, `pwn`, `crypto`, `learning`, `docs`, `cli`, `cloud`, `mobile`, `redteam`)
+- `repo:<name>` — filter by source repo (`hacktricks`, `arsenal-ng`, `mitre-attack`, `ctfsearch`, `0xdf-cheatsheets`, `cryptohack-book`, …)
+- `year:<YYYY>` & `type:<type>` — `ctfsearch.com`-style filtering (e.g. `year:2024 type:pwn heap`)
+- `wiki <query>` / `0xdf <query>` — live-search only Wikipedia or only 0xdf
+- Automatic abbreviation expansion: `sqli`, `privesc`, `xss`, `lfi`, `rfi`, `rce`, `ssrf`, `ssti`, `xxe`, `csrf`, `idor`, `revshell`, `adcs`, `bof`, `rop`, `jwt`, `cmdi`, `deser`
+
+## Customizing Sources
+
+Edit `~/.config/chtsht/repos.toml` to add any Git repo (`[[repos]]`) or local Markdown/Obsidian notes directory (`[[local]]`), and `~/.config/chtsht/vars.toml` for runtime command placeholders.
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).

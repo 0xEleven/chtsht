@@ -1,0 +1,934 @@
+use crate::core::extractor::inject_variables;
+use crate::core::models::{CodeBlock, FetchedPage, LiveSearchResult, SearchHit};
+use crate::tui::renderer::{RenderedHeading, RenderedLink};
+use crate::tui::theme::ThemePalette;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::Frame;
+use std::collections::BTreeMap;
+
+/// Editing state inside the Runtime Variables modal.
+#[derive(Debug, Clone)]
+pub struct VarEditState {
+    pub is_new: bool,
+    pub key: String,
+    pub value: String,
+    pub editing_key: bool,
+}
+
+/// Active modal overlay state.
+#[derive(Debug, Clone)]
+pub enum ActiveModal {
+    None,
+    CodeExtractor {
+        blocks: Vec<CodeBlock>,
+        selected: usize,
+        apply_vars: bool,
+    },
+    RuntimeVars {
+        entries: Vec<(String, String)>,
+        selected: usize,
+        editing: Option<VarEditState>,
+    },
+    UrlFetch {
+        input: String,
+        loading: bool,
+        preview: Option<FetchedPage>,
+        error: Option<String>,
+    },
+    LiveSearch {
+        query: String,
+        editing_query: bool,
+        loading: bool,
+        results: Vec<LiveSearchResult>,
+        selected: usize,
+        error: Option<String>,
+    },
+    SyncStatus {
+        title: String,
+        running: bool,
+        logs: Vec<String>,
+    },
+    References {
+        links: Vec<RenderedLink>,
+        selected: usize,
+    },
+    Outline {
+        headings: Vec<RenderedHeading>,
+        selected: usize,
+    },
+    Bookmarks {
+        items: Vec<SearchHit>,
+        selected: usize,
+    },
+    Help,
+}
+
+/// Render whichever modal overlay is currently active and return its clickable list `(rect, scroll_offset)`.
+pub fn render_modal(
+    frame: &mut Frame,
+    modal: &ActiveModal,
+    vars: &BTreeMap<String, String>,
+    theme: &ThemePalette,
+) -> Option<(Rect, usize)> {
+    match modal {
+        ActiveModal::None => None,
+        ActiveModal::CodeExtractor {
+            blocks,
+            selected,
+            apply_vars,
+        } => Some(render_code_extractor(
+            frame,
+            blocks,
+            *selected,
+            *apply_vars,
+            vars,
+            theme,
+        )),
+        ActiveModal::RuntimeVars {
+            entries,
+            selected,
+            editing,
+        } => Some(render_runtime_vars(
+            frame,
+            entries,
+            *selected,
+            editing.as_ref(),
+            theme,
+        )),
+        ActiveModal::UrlFetch {
+            input,
+            loading,
+            preview,
+            error,
+        } => {
+            render_url_fetch(frame, input, *loading, preview.as_ref(), error.as_deref(), theme);
+            None
+        }
+        ActiveModal::LiveSearch {
+            query,
+            editing_query,
+            loading,
+            results,
+            selected,
+            error,
+        } => Some(render_live_search(
+            frame,
+            query,
+            *editing_query,
+            *loading,
+            results,
+            *selected,
+            error.as_deref(),
+            theme,
+        )),
+        ActiveModal::SyncStatus {
+            title,
+            running,
+            logs,
+        } => {
+            render_sync_status(frame, title, *running, logs, theme);
+            None
+        }
+        ActiveModal::References { links, selected } => {
+            Some(render_references_modal(frame, links, *selected, theme))
+        }
+        ActiveModal::Outline { headings, selected } => {
+            Some(render_outline_modal(frame, headings, *selected, theme))
+        }
+        ActiveModal::Bookmarks { items, selected } => {
+            Some(render_bookmarks_modal(frame, items, *selected, theme))
+        }
+        ActiveModal::Help => {
+            render_help_modal(frame, theme);
+            None
+        }
+    }
+}
+
+fn render_code_extractor(
+    frame: &mut Frame,
+    blocks: &[CodeBlock],
+    selected: usize,
+    apply_vars: bool,
+    vars: &BTreeMap<String, String>,
+    theme: &ThemePalette,
+) -> (Rect, usize) {
+    let area = centered_rect(84, 78, frame.area());
+    frame.render_widget(Clear, area);
+
+    let outer = Block::default()
+        .title(format!(
+            " Code Block Extractor ({} blocks) │ Vars: {} ",
+            blocks.len(),
+            if apply_vars { "ON" } else { "OFF" }
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(true))
+        .style(Style::default().bg(theme.modal_bg));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage(40),
+            Constraint::Min(5),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let mut offset = 0usize;
+    if blocks.is_empty() {
+        let empty = Paragraph::new("No fenced code blocks found in the active document.")
+            .style(theme.muted_style());
+        frame.render_widget(empty, chunks[0]);
+    } else {
+        let items: Vec<ListItem> = blocks
+            .iter()
+            .map(|b| {
+                let first_line = b.raw_code.lines().next().unwrap_or("");
+                let line = Line::from(vec![
+                    Span::styled(
+                        format!("#{} ", b.index + 1),
+                        Style::default().fg(theme.accent),
+                    ),
+                    Span::styled(
+                        format!("[{}] ", b.language),
+                        Style::default().fg(theme.warning),
+                    ),
+                    Span::styled(
+                        format!("{} — ", b.heading),
+                        Style::default().fg(theme.secondary),
+                    ),
+                    Span::styled(first_line.to_string(), Style::default().fg(theme.text)),
+                ]);
+                ListItem::new(line)
+            })
+            .collect();
+
+        let mut list_state = ListState::default();
+        list_state.select(Some(selected.min(blocks.len().saturating_sub(1))));
+
+        let list = List::new(items)
+            .block(
+                Block::default()
+                    .borders(Borders::BOTTOM)
+                    .border_style(Style::default().fg(theme.border)),
+            )
+            .highlight_style(theme.selected_row())
+            .highlight_symbol("▸ ");
+        frame.render_stateful_widget(list, chunks[0], &mut list_state);
+        offset = list_state.offset();
+
+        if let Some(block) = blocks.get(selected) {
+            let preview_code = if apply_vars {
+                inject_variables(&block.raw_code, vars)
+            } else {
+                block.raw_code.clone()
+            };
+
+            let preview = Paragraph::new(preview_code)
+                .block(
+                    Block::default()
+                        .title(format!(
+                            " Preview [{}] (line {}) ",
+                            block.language, block.line_start
+                        ))
+                        .borders(Borders::NONE),
+                )
+                .style(Style::default().fg(theme.success))
+                .wrap(Wrap { trim: false });
+            frame.render_widget(preview, chunks[1]);
+        }
+    }
+
+    let help = Paragraph::new(Line::from(vec![
+        Span::styled("↑/↓ j/k", theme.key_badge()),
+        Span::raw(" select  "),
+        Span::styled("Enter/y", theme.key_badge()),
+        Span::raw(" copy  "),
+        Span::styled("t", theme.key_badge()),
+        Span::raw(" toggle vars  "),
+        Span::styled("Esc", theme.key_badge()),
+        Span::raw(" close"),
+    ]))
+    .style(theme.muted_style());
+    frame.render_widget(help, chunks[2]);
+    (chunks[0], offset)
+}
+
+fn render_runtime_vars(
+    frame: &mut Frame,
+    entries: &[(String, String)],
+    selected: usize,
+    editing: Option<&VarEditState>,
+    theme: &ThemePalette,
+) -> (Rect, usize) {
+    let area = centered_rect(72, 70, frame.area());
+    frame.render_widget(Clear, area);
+
+    let outer = Block::default()
+        .title(" Runtime Variables (vars.toml) ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(true))
+        .style(Style::default().bg(theme.modal_bg));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(5),
+            Constraint::Length(4),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let items: Vec<ListItem> = entries
+        .iter()
+        .map(|(k, v)| {
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{k:<16}"),
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" = ", theme.muted_style()),
+                Span::styled(v.clone(), Style::default().fg(theme.success)),
+            ]))
+        })
+        .collect();
+
+    let mut state = ListState::default();
+    if !entries.is_empty() {
+        state.select(Some(selected.min(entries.len().saturating_sub(1))));
+    }
+    let list = List::new(items)
+        .highlight_style(theme.selected_row())
+        .highlight_symbol("▸ ");
+    frame.render_stateful_widget(list, chunks[0], &mut state);
+
+    if let Some(edit) = editing {
+        let key_style = if edit.editing_key {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text)
+        };
+        let val_style = if !edit.editing_key {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text)
+        };
+        let edit_box = Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled("Key  : ", theme.muted_style()),
+                Span::styled(
+                    format!(
+                        "{}{}",
+                        edit.key,
+                        if edit.editing_key { "█" } else { "" }
+                    ),
+                    key_style,
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Value: ", theme.muted_style()),
+                Span::styled(
+                    format!(
+                        "{}{}",
+                        edit.value,
+                        if !edit.editing_key { "█" } else { "" }
+                    ),
+                    val_style,
+                ),
+            ]),
+        ])
+        .block(
+            Block::default()
+                .title(if edit.is_new {
+                    " Add Variable (Tab switches field, Enter saves) "
+                } else {
+                    " Edit Variable (Enter saves, Esc cancels) "
+                })
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme.secondary)),
+        );
+        frame.render_widget(edit_box, chunks[1]);
+    } else {
+        let info = Paragraph::new(
+            "Placeholders like <HOST>, {{HOST}}, {{target|default}}, ${HOST}, and $HOST are replaced automatically when copying code blocks.",
+        )
+        .style(theme.muted_style())
+        .wrap(Wrap { trim: true });
+        frame.render_widget(info, chunks[1]);
+    }
+
+    let help = Paragraph::new(Line::from(vec![
+        Span::styled("j/k", theme.key_badge()),
+        Span::raw(" move  "),
+        Span::styled("Enter/e", theme.key_badge()),
+        Span::raw(" edit  "),
+        Span::styled("a", theme.key_badge()),
+        Span::raw(" add  "),
+        Span::styled("d", theme.key_badge()),
+        Span::raw(" delete  "),
+        Span::styled("Esc", theme.key_badge()),
+        Span::raw(" close"),
+    ]))
+    .style(theme.muted_style());
+    frame.render_widget(help, chunks[2]);
+    (chunks[0], state.offset())
+}
+
+fn render_url_fetch(
+    frame: &mut Frame,
+    input: &str,
+    loading: bool,
+    preview: Option<&FetchedPage>,
+    error: Option<&str>,
+    theme: &ThemePalette,
+) {
+    let area = centered_rect(82, 74, frame.area());
+    frame.render_widget(Clear, area);
+
+    let outer = Block::default()
+        .title(" Fetch URL to CommonMark ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(true))
+        .style(Style::default().bg(theme.modal_bg));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let url_widget = Paragraph::new(format!("{input}█"))
+        .block(
+            Block::default()
+                .title(" Target URL (https://...) ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme.accent)),
+        )
+        .style(Style::default().fg(theme.text));
+    frame.render_widget(url_widget, chunks[0]);
+
+    let body_text = if loading {
+        Paragraph::new("Fetching and converting HTML to CommonMark...")
+            .style(Style::default().fg(theme.warning))
+    } else if let Some(err) = error {
+        Paragraph::new(format!("Error: {err}"))
+            .style(Style::default().fg(theme.danger))
+            .wrap(Wrap { trim: true })
+    } else if let Some(page) = preview {
+        let excerpt: String = page.markdown.lines().take(24).collect::<Vec<_>>().join("\n");
+        Paragraph::new(format!("Title: {}\n\n{excerpt}", page.title))
+            .style(Style::default().fg(theme.text))
+            .wrap(Wrap { trim: false })
+    } else {
+        Paragraph::new("Paste or type a URL and press Enter to fetch and preview.")
+            .style(theme.muted_style())
+    };
+    frame.render_widget(body_text, chunks[1]);
+
+    let help = Paragraph::new(Line::from(vec![
+        Span::styled("Enter", theme.key_badge()),
+        Span::raw(" fetch  "),
+        Span::styled("Ctrl+S", theme.key_badge()),
+        Span::raw(" save & index  "),
+        Span::styled("Esc", theme.key_badge()),
+        Span::raw(" close"),
+    ]))
+    .style(theme.muted_style());
+    frame.render_widget(help, chunks[2]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_live_search(
+    frame: &mut Frame,
+    query: &str,
+    editing_query: bool,
+    loading: bool,
+    results: &[LiveSearchResult],
+    selected: usize,
+    error: Option<&str>,
+    theme: &ThemePalette,
+) -> (Rect, usize) {
+    let area = centered_rect(86, 80, frame.area());
+    frame.render_widget(Clear, area);
+
+    let outer = Block::default()
+        .title(" Live Search (0xdf + Wikipedia + Google + DDG + GitHub) ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(true))
+        .style(Style::default().bg(theme.modal_bg));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(6),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let cursor = if editing_query { "█" } else { "" };
+    let search_box = Paragraph::new(format!("{query}{cursor}"))
+        .block(
+            Block::default()
+                .title(if editing_query {
+                    " Query [typing — Enter to search] "
+                } else {
+                    " Query [press / to edit] "
+                })
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(theme.border_style(editing_query)),
+        )
+        .style(Style::default().fg(theme.text));
+    frame.render_widget(search_box, chunks[0]);
+
+    let mut offset = 0usize;
+    if loading {
+        let p = Paragraph::new(
+            "Querying 0xdf, Wikipedia, Google, DuckDuckGo & GitHub (fused via RRF)...",
+        )
+        .style(Style::default().fg(theme.warning));
+        frame.render_widget(p, chunks[1]);
+    } else if let Some(err) = error {
+        let p = Paragraph::new(format!("Search error: {err}"))
+            .style(Style::default().fg(theme.danger))
+            .wrap(Wrap { trim: true });
+        frame.render_widget(p, chunks[1]);
+    } else if results.is_empty() {
+        let p = Paragraph::new(
+            "Type a few words (e.g. 'kerberos', 'wiki active directory', '0xdf adcs', 'sqli') and press Enter.",
+        )
+        .style(theme.muted_style());
+        frame.render_widget(p, chunks[1]);
+    } else {
+        let items: Vec<ListItem> = results
+            .iter()
+            .map(|r| {
+                let badge_color = match r.source.as_str() {
+                    "0xdf" => theme.success,
+                    "Wikipedia" => theme.inline_code_fg,
+                    "Google" => theme.accent,
+                    "GitHub" => theme.secondary,
+                    _ => theme.warning,
+                };
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(
+                            format!("[{}] ", r.source),
+                            Style::default()
+                                .fg(badge_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            r.title.clone(),
+                            Style::default()
+                                .fg(theme.text)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                    Line::from(Span::styled(
+                        format!("  {} — {}", r.url, r.snippet),
+                        theme.muted_style(),
+                    )),
+                ])
+            })
+            .collect();
+
+        let mut state = ListState::default();
+        state.select(Some(selected.min(results.len().saturating_sub(1))));
+        let list = List::new(items)
+            .highlight_style(theme.selected_row())
+            .highlight_symbol("▸ ");
+        frame.render_stateful_widget(list, chunks[1], &mut state);
+        offset = state.offset();
+    }
+
+    let help = Paragraph::new(Line::from(vec![
+        Span::styled("/", theme.key_badge()),
+        Span::raw(" edit  "),
+        Span::styled("j/k", theme.key_badge()),
+        Span::raw(" select  "),
+        Span::styled("Enter", theme.key_badge()),
+        Span::raw(" preview  "),
+        Span::styled("s", theme.key_badge()),
+        Span::raw(" save & index  "),
+        Span::styled("Esc", theme.key_badge()),
+        Span::raw(" close"),
+    ]))
+    .style(theme.muted_style());
+    frame.render_widget(help, chunks[2]);
+    (chunks[1], offset)
+}
+
+fn render_sync_status(
+    frame: &mut Frame,
+    title: &str,
+    running: bool,
+    logs: &[String],
+    theme: &ThemePalette,
+) {
+    let area = centered_rect(76, 68, frame.area());
+    frame.render_widget(Clear, area);
+
+    let status_tag = if running { "RUNNING" } else { "DONE" };
+    let outer = Block::default()
+        .title(format!(" {title} [{status_tag}] "))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(true))
+        .style(Style::default().bg(theme.modal_bg));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(1)])
+        .split(inner);
+
+    let max_lines = chunks[0].height as usize;
+    let start = logs.len().saturating_sub(max_lines);
+    let visible: Vec<Line> = logs[start..]
+        .iter()
+        .map(|entry| {
+            let style = if entry.starts_with("[ERR]") {
+                Style::default().fg(theme.danger)
+            } else if entry.starts_with("[OK]") {
+                Style::default().fg(theme.success)
+            } else {
+                Style::default().fg(theme.text)
+            };
+            Line::from(Span::styled(entry.clone(), style))
+        })
+        .collect();
+
+    frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), chunks[0]);
+
+    let help = Paragraph::new(Line::from(vec![
+        Span::styled("Esc / Enter", theme.key_badge()),
+        Span::raw(if running {
+            " hide (sync continues in background)"
+        } else {
+            " close"
+        }),
+    ]))
+    .style(theme.muted_style());
+    frame.render_widget(help, chunks[1]);
+}
+
+fn render_references_modal(
+    frame: &mut Frame,
+    links: &[RenderedLink],
+    selected: usize,
+    theme: &ThemePalette,
+) -> (Rect, usize) {
+    let area = centered_rect(82, 72, frame.area());
+    frame.render_widget(Clear, area);
+
+    let outer = Block::default()
+        .title(format!(" References ({}) ", links.len()))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(true))
+        .style(Style::default().bg(theme.modal_bg));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Length(1)])
+        .split(inner);
+
+    let mut offset = 0usize;
+    if links.is_empty() {
+        let empty = Paragraph::new("No external references found in this document.")
+            .style(theme.muted_style());
+        frame.render_widget(empty, chunks[0]);
+    } else {
+        let items: Vec<ListItem> = links
+            .iter()
+            .enumerate()
+            .map(|(i, link)| {
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(
+                            format!("#{} ", i + 1),
+                            Style::default().fg(theme.accent),
+                        ),
+                        Span::styled(
+                            format!("{} ↗", link.label),
+                            Style::default()
+                                .fg(theme.text)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                    Line::from(Span::styled(
+                        format!("  {}", link.url),
+                        Style::default().fg(theme.inline_code_fg),
+                    )),
+                ])
+            })
+            .collect();
+
+        let mut state = ListState::default();
+        state.select(Some(selected.min(links.len().saturating_sub(1))));
+        let list = List::new(items)
+            .highlight_style(theme.selected_row())
+            .highlight_symbol("▸ ");
+        frame.render_stateful_widget(list, chunks[0], &mut state);
+        offset = state.offset();
+    }
+
+    let help = Paragraph::new(Line::from(vec![
+        Span::styled("Click/Enter", theme.key_badge()),
+        Span::raw(" open  "),
+        Span::styled("f", theme.key_badge()),
+        Span::raw(" fetch into chtsht  "),
+        Span::styled("c", theme.key_badge()),
+        Span::raw(" copy URL  "),
+        Span::styled("Esc", theme.key_badge()),
+        Span::raw(" close"),
+    ]))
+    .style(theme.muted_style());
+    frame.render_widget(help, chunks[1]);
+    (chunks[0], offset)
+}
+
+fn render_outline_modal(
+    frame: &mut Frame,
+    headings: &[RenderedHeading],
+    selected: usize,
+    theme: &ThemePalette,
+) -> (Rect, usize) {
+    let area = centered_rect(64, 68, frame.area());
+    frame.render_widget(Clear, area);
+
+    let outer = Block::default()
+        .title(format!(" Document Outline ({}) ", headings.len()))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(true))
+        .style(Style::default().bg(theme.modal_bg));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(1)])
+        .split(inner);
+
+    let mut offset = 0usize;
+    if headings.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No headings in this document.").style(theme.muted_style()),
+            chunks[0],
+        );
+    } else {
+        let items: Vec<ListItem> = headings
+            .iter()
+            .map(|h| {
+                let indent = "  ".repeat(h.level.saturating_sub(1) as usize);
+                ListItem::new(Line::from(vec![
+                    Span::raw(indent),
+                    Span::styled(h.text.clone(), theme.heading(h.level)),
+                ]))
+            })
+            .collect();
+        let mut state = ListState::default();
+        state.select(Some(selected.min(headings.len().saturating_sub(1))));
+        let list = List::new(items)
+            .highlight_style(theme.selected_row())
+            .highlight_symbol("▸ ");
+        frame.render_stateful_widget(list, chunks[0], &mut state);
+        offset = state.offset();
+    }
+
+    let help = Paragraph::new(Line::from(vec![
+        Span::styled("Click/Enter", theme.key_badge()),
+        Span::raw(" jump to section  "),
+        Span::styled("j/k", theme.key_badge()),
+        Span::raw(" move  "),
+        Span::styled("Esc", theme.key_badge()),
+        Span::raw(" close"),
+    ]))
+    .style(theme.muted_style());
+    frame.render_widget(help, chunks[1]);
+    (chunks[0], offset)
+}
+
+fn render_bookmarks_modal(
+    frame: &mut Frame,
+    items: &[SearchHit],
+    selected: usize,
+    theme: &ThemePalette,
+) -> (Rect, usize) {
+    let area = centered_rect(76, 68, frame.area());
+    frame.render_widget(Clear, area);
+
+    let outer = Block::default()
+        .title(format!(" ★ Bookmarks ({}) ", items.len()))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(true))
+        .style(Style::default().bg(theme.modal_bg));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(1)])
+        .split(inner);
+
+    let mut offset = 0usize;
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No bookmarks yet. Press `b` while reading any guide to pin it here.")
+                .style(theme.muted_style()),
+            chunks[0],
+        );
+    } else {
+        let list_items: Vec<ListItem> = items
+            .iter()
+            .map(|h| {
+                ListItem::new(Line::from(vec![
+                    Span::styled("★ ", Style::default().fg(theme.warning)),
+                    Span::styled(
+                        h.title.clone(),
+                        Style::default()
+                            .fg(theme.text)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("  · {} [{}]", h.repo, h.category),
+                        theme.muted_style(),
+                    ),
+                ]))
+            })
+            .collect();
+        let mut state = ListState::default();
+        state.select(Some(selected.min(items.len().saturating_sub(1))));
+        let list = List::new(list_items)
+            .highlight_style(theme.selected_row())
+            .highlight_symbol("▸ ");
+        frame.render_stateful_widget(list, chunks[0], &mut state);
+        offset = state.offset();
+    }
+
+    let help = Paragraph::new(Line::from(vec![
+        Span::styled("Click/Enter", theme.key_badge()),
+        Span::raw(" open  "),
+        Span::styled("d", theme.key_badge()),
+        Span::raw(" remove  "),
+        Span::styled("Esc", theme.key_badge()),
+        Span::raw(" close"),
+    ]))
+    .style(theme.muted_style());
+    frame.render_widget(help, chunks[1]);
+    (chunks[0], offset)
+}
+
+fn render_help_modal(frame: &mut Frame, theme: &ThemePalette) {
+    let area = centered_rect(76, 76, frame.area());
+    frame.render_widget(Clear, area);
+
+    let outer = Block::default()
+        .title(" chtsht — Quick Guide ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(true))
+        .style(Style::default().bg(theme.modal_bg));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let row = |k: &str, desc: &str| {
+        Line::from(vec![
+            Span::styled(format!("  {k:<14}"), theme.key_badge()),
+            Span::styled(desc.to_string(), Style::default().fg(theme.text)),
+        ])
+    };
+    let section = |title: &str| {
+        Line::from(Span::styled(
+            format!(" {title}"),
+            Style::default()
+                .fg(theme.success)
+                .add_modifier(Modifier::BOLD),
+        ))
+    };
+
+    let lines = vec![
+        section("Navigation & Focus"),
+        row("/", "Focus search bar"),
+        row("H / Esc", "Return to centered Home search"),
+        row("f", "Toggle Zen Focus reader (centered column)"),
+        row("Tab", "Cycle panes (Search -> Topics -> Matches -> Reader)"),
+        row("t", "Jump to section (Table of Contents outline)"),
+        row("Ctrl+F  n/N", "Find inside active document (next / previous)"),
+        Line::default(),
+        section("Commands, Links & Bookmarks"),
+        row("Click code / y", "Copy command with vars.toml & {{arg|default}} filled"),
+        row("Click link / o", "Open reference in browser (right-click fetches in-app)"),
+        row("b / B", "Toggle bookmark on active guide / open Bookmarks"),
+        row("v", "Edit runtime variables (HOST, LHOST, USER, etc.)"),
+        Line::default(),
+        section("Search Operators & Live Web"),
+        row("Ctrl+G", "Dedicated live search (0xdf + Wikipedia + Google + GitHub)"),
+        row("cat: / repo:", "Filter by topic or repo (e.g. cat:techniques, repo:arsenal-ng)"),
+        row("year: / type:", "Filter CTF writeups (e.g. year:2024 type:pwn heap)"),
+        row("wiki / 0xdf", "Live search only Wikipedia or only 0xdf"),
+        row("T / S / C / w", "Cycle theme / Sync repos / Crawl feeds / Fetch URL"),
+        Line::default(),
+        Line::from(Span::styled(
+            "  Press Esc, Enter, or ? to close",
+            theme.muted_style(),
+        )),
+    ];
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+/// Compute a centered rectangle occupying `percent_x` by `percent_y` of `area`.
+pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vertical[1])[1]
+}
