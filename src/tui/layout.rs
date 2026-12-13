@@ -82,18 +82,44 @@ pub fn draw(frame: &mut Frame, app: &AppState) {
                     .constraints([Constraint::Percentage(32), Constraint::Percentage(68)])
                     .split(root[1]);
 
-                let left_rows = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Length(8), Constraint::Min(6)])
-                    .split(cols[0]);
+                let show_web_live = !app.offline_mode
+                    && (app.live_searching || !app.live_results.is_empty())
+                    && cols[0].height >= 20;
 
-                regions.categories = left_rows[0];
-                regions.results = left_rows[1];
-                regions.reader = cols[1];
+                if show_web_live {
+                    let live_h = (cols[0].height / 3).clamp(8, 12);
+                    let left_rows = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([
+                            Constraint::Length(7),
+                            Constraint::Min(6),
+                            Constraint::Length(live_h),
+                        ])
+                        .split(cols[0]);
 
-                render_categories(frame, left_rows[0], app, &mut regions);
-                render_results(frame, left_rows[1], app, &mut regions);
-                render_reader(frame, cols[1], app, &mut regions);
+                    regions.categories = left_rows[0];
+                    regions.results = left_rows[1];
+                    regions.web_live = left_rows[2];
+                    regions.reader = cols[1];
+
+                    render_categories(frame, left_rows[0], app, &mut regions);
+                    render_results(frame, left_rows[1], app, &mut regions, false);
+                    render_web_live(frame, left_rows[2], app, &mut regions);
+                    render_reader(frame, cols[1], app, &mut regions);
+                } else {
+                    let left_rows = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Length(8), Constraint::Min(6)])
+                        .split(cols[0]);
+
+                    regions.categories = left_rows[0];
+                    regions.results = left_rows[1];
+                    regions.reader = cols[1];
+
+                    render_categories(frame, left_rows[0], app, &mut regions);
+                    render_results(frame, left_rows[1], app, &mut regions, true);
+                    render_reader(frame, cols[1], app, &mut regions);
+                }
             } else {
                 let rows = Layout::default()
                     .direction(Direction::Vertical)
@@ -103,7 +129,7 @@ pub fn draw(frame: &mut Frame, app: &AppState) {
                 regions.results = rows[0];
                 regions.reader = rows[1];
 
-                render_results(frame, rows[0], app, &mut regions);
+                render_results(frame, rows[0], app, &mut regions, true);
                 render_reader(frame, rows[1], app, &mut regions);
             }
 
@@ -443,15 +469,24 @@ fn render_results(
     area: Rect,
     app: &AppState,
     regions: &mut LayoutRegions,
+    include_live_inline: bool,
 ) {
     let theme = &app.theme;
     let focused = app.focus == FocusPane::Results;
-    let entries = app.combined_entries();
+    let entries: Vec<ResultEntry> = if include_live_inline {
+        app.combined_entries()
+    } else {
+        app.results
+            .iter()
+            .cloned()
+            .map(ResultEntry::Local)
+            .collect()
+    };
     let local_count = app.results.len();
     let live_count = app.live_results.len();
 
-    let title = if live_count > 0 {
-        format!(" Matches ({local_count} + {live_count} live) ")
+    let title = if include_live_inline && live_count > 0 {
+        format!(" Matches ({local_count} + {live_count} web) ")
     } else {
         format!(" Matches ({local_count}) ")
     };
@@ -503,17 +538,10 @@ fn render_results(
                 ListItem::new(vec![line1, line2])
             }
             ResultEntry::Live(live) => {
-                let badge_color = match live.source.as_str() {
-                    "Tavily" => theme.accent,
-                    "0xdf" => theme.success,
-                    "Wikipedia" => theme.inline_code_fg,
-                    "Google" => theme.accent,
-                    "GitHub" => theme.secondary,
-                    _ => theme.warning,
-                };
+                let (tag, badge_color) = live_source_badge(&live.source, theme);
                 let line1 = Line::from(vec![
                     Span::styled(
-                        format!("{} ", live.source),
+                        format!("[{tag}] "),
                         Style::default()
                             .fg(badge_color)
                             .add_modifier(Modifier::BOLD),
@@ -556,6 +584,111 @@ fn render_results(
 
     frame.render_stateful_widget(list, area, &mut state);
     regions.results_offset = state.offset();
+}
+
+fn live_source_badge(source: &str, theme: &crate::tui::theme::ThemePalette) -> (&'static str, ratatui::style::Color) {
+    match source {
+        "Tavily" => ("Tavily", theme.accent),
+        "0xdf" => ("0xdf", theme.success),
+        "Wikipedia" => ("Wiki", theme.inline_code_fg),
+        "Google" => ("Google", theme.accent),
+        "GitHub" => ("GitHub", theme.secondary),
+        "DuckDuckGo" => ("DDG", theme.warning),
+        _ => ("Web", theme.warning),
+    }
+}
+
+fn render_web_live(
+    frame: &mut Frame,
+    area: Rect,
+    app: &AppState,
+    regions: &mut LayoutRegions,
+) {
+    let theme = &app.theme;
+    let focused = app.focus == FocusPane::WebLive;
+
+    let title = if app.live_searching {
+        format!(
+            " {} Web Live ({}) ",
+            spinner_char(app.spinner_tick),
+            app.live_results.len()
+        )
+    } else {
+        format!(" Web Live ({}) · click to open ", app.live_results.len())
+    };
+
+    if app.live_results.is_empty() {
+        let msg = if app.live_searching {
+            format!(
+                "{} Searching Tavily, 0xdf, Wiki & GitHub...",
+                spinner_char(app.spinner_tick)
+            )
+        } else {
+            "No live web hits for this query.".to_string()
+        };
+        let empty = Paragraph::new(msg)
+            .block(
+                Block::default()
+                    .title(Span::styled(title, theme.title_style(focused)))
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(theme.border_style(focused)),
+            )
+            .style(theme.muted_style())
+            .wrap(Wrap { trim: true });
+        frame.render_widget(empty, area);
+        return;
+    }
+
+    let items: Vec<ListItem> = app
+        .live_results
+        .iter()
+        .map(|live| {
+            let (tag, badge_color) = live_source_badge(&live.source, theme);
+            let line1 = Line::from(vec![
+                Span::styled(
+                    format!("[{tag}] "),
+                    Style::default()
+                        .fg(badge_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    live.title.clone(),
+                    Style::default()
+                        .fg(theme.text)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            let clean_snip: String = live
+                .snippet
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .take(56)
+                .collect();
+            let line2 = Line::from(Span::styled(clean_snip, theme.muted_style()));
+            ListItem::new(vec![line1, line2])
+        })
+        .collect();
+
+    let selected_idx = app
+        .selected_live
+        .min(app.live_results.len().saturating_sub(1));
+    let mut state = app.live_state.borrow_mut();
+    state.select(Some(selected_idx));
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .title(Span::styled(title, theme.title_style(focused)))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(theme.border_style(focused)),
+        )
+        .highlight_style(theme.selected_row())
+        .highlight_symbol("▸ ");
+
+    frame.render_stateful_widget(list, area, &mut state);
+    regions.web_live_offset = state.offset();
 }
 
 fn render_reader(

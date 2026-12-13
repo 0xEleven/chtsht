@@ -125,6 +125,8 @@ pub struct LayoutRegions {
     pub categories_offset: usize,
     pub results: Rect,
     pub results_offset: usize,
+    pub web_live: Rect,
+    pub web_live_offset: usize,
     pub reader: Rect,
     pub reader_text: Rect,
     pub status_bar: Rect,
@@ -140,25 +142,40 @@ pub enum FocusPane {
     Search,
     Categories,
     Results,
+    WebLive,
     Reader,
 }
 
 impl FocusPane {
-    fn next(self) -> Self {
+    fn next(self, has_web_live: bool) -> Self {
         match self {
             FocusPane::Search => FocusPane::Categories,
             FocusPane::Categories => FocusPane::Results,
-            FocusPane::Results => FocusPane::Reader,
+            FocusPane::Results => {
+                if has_web_live {
+                    FocusPane::WebLive
+                } else {
+                    FocusPane::Reader
+                }
+            }
+            FocusPane::WebLive => FocusPane::Reader,
             FocusPane::Reader => FocusPane::Search,
         }
     }
 
-    fn prev(self) -> Self {
+    fn prev(self, has_web_live: bool) -> Self {
         match self {
             FocusPane::Search => FocusPane::Reader,
             FocusPane::Categories => FocusPane::Search,
             FocusPane::Results => FocusPane::Categories,
-            FocusPane::Reader => FocusPane::Results,
+            FocusPane::WebLive => FocusPane::Results,
+            FocusPane::Reader => {
+                if has_web_live {
+                    FocusPane::WebLive
+                } else {
+                    FocusPane::Results
+                }
+            }
         }
     }
 }
@@ -231,6 +248,8 @@ pub struct AppState {
     pub results: Vec<SearchHit>,
     pub selected_result: usize,
     pub results_state: RefCell<ListState>,
+    pub selected_live: usize,
+    pub live_state: RefCell<ListState>,
 
     pub active_doc: Option<Document>,
     pub active_doc_bookmarked: bool,
@@ -383,6 +402,8 @@ pub async fn run_tui(
         results: Vec::new(),
         selected_result: 0,
         results_state: RefCell::new(ListState::default()),
+        selected_live: 0,
+        live_state: RefCell::new(ListState::default()),
         active_doc: None,
         active_doc_bookmarked: false,
         bookmarked_ids: initial_bookmarks,
@@ -526,12 +547,16 @@ impl AppState {
     }
 
     fn run_query_in_workspace(&mut self, query: String) {
-        self.query = query;
+        self.query = query.clone();
         self.screen = ScreenMode::Workspace;
         self.reader_fullscreen = false;
         self.focus = FocusPane::Results;
         self.spawn_search();
-        self.schedule_inline_live_search();
+        let trimmed = query.trim().to_string();
+        if !self.offline_mode && trimmed.len() >= 2 {
+            self.live_debounce_deadline = None;
+            self.spawn_inline_live_search(trimmed);
+        }
     }
     fn reduce(&mut self, msg: AppMessage) {
         match msg {
@@ -603,6 +628,7 @@ impl AppState {
                 self.live_searching = false;
                 if let Ok(items) = result {
                     self.live_results = items;
+                    self.selected_live = 0;
                 }
             }
             AppMessage::UrlFetched { result, auto_save } => match result {
@@ -1135,13 +1161,30 @@ impl AppState {
                 self.focus = FocusPane::Results;
                 let inner_y = row.saturating_sub(regions.results.y.saturating_add(1)) as usize;
                 let clicked_idx = regions.results_offset + (inner_y / 2);
-                let total = self.results.len() + self.live_results.len();
+                let has_separate_live = regions.web_live.height > 0;
+                let total = if has_separate_live {
+                    self.results.len()
+                } else {
+                    self.results.len() + self.live_results.len()
+                };
                 if clicked_idx < total {
                     let already_selected = clicked_idx == self.selected_result;
                     self.select_result_index(clicked_idx);
                     if already_selected && clicked_idx < self.results.len() {
                         self.focus = FocusPane::Reader;
                     }
+                }
+                return;
+            }
+
+            if !self.reader_fullscreen && rect_contains(regions.web_live, col, row) {
+                self.focus = FocusPane::WebLive;
+                let inner_y = row.saturating_sub(regions.web_live.y.saturating_add(1)) as usize;
+                let clicked_idx = regions.web_live_offset + (inner_y / 2);
+                if let Some(live) = self.live_results.get(clicked_idx).cloned() {
+                    self.selected_live = clicked_idx;
+                    self.status_message = format!("Fetching & indexing [{}] {}...", live.source, live.title);
+                    self.spawn_fetch_url(live.url, true);
                 }
                 return;
             }
@@ -1230,7 +1273,9 @@ impl AppState {
         if self.screen == ScreenMode::Workspace {
             match mouse.kind {
                 MouseEventKind::ScrollDown => {
-                    if !self.reader_fullscreen && rect_contains(regions.results, col, row) {
+                    if !self.reader_fullscreen && rect_contains(regions.web_live, col, row) {
+                        self.move_live_selection(1);
+                    } else if !self.reader_fullscreen && rect_contains(regions.results, col, row) {
                         self.move_result_selection(1);
                     } else if !self.reader_fullscreen && rect_contains(regions.categories, col, row)
                     {
@@ -1243,7 +1288,9 @@ impl AppState {
                     }
                 }
                 MouseEventKind::ScrollUp => {
-                    if !self.reader_fullscreen && rect_contains(regions.results, col, row) {
+                    if !self.reader_fullscreen && rect_contains(regions.web_live, col, row) {
+                        self.move_live_selection(-1);
+                    } else if !self.reader_fullscreen && rect_contains(regions.results, col, row) {
                         self.move_result_selection(-1);
                     } else if !self.reader_fullscreen && rect_contains(regions.categories, col, row)
                     {
@@ -1525,12 +1572,13 @@ impl AppState {
         }
 
         // Tab / BackTab cycles panes from anywhere (even Search)
+        let has_web_live = self.regions.borrow().web_live.height > 0;
         if key.code == KeyCode::Tab {
-            self.focus = self.focus.next();
+            self.focus = self.focus.next(has_web_live);
             return;
         }
         if key.code == KeyCode::BackTab {
-            self.focus = self.focus.prev();
+            self.focus = self.focus.prev(has_web_live);
             return;
         }
 
@@ -1624,6 +1672,7 @@ impl AppState {
         match self.focus {
             FocusPane::Categories => self.handle_categories_key(key),
             FocusPane::Results => self.handle_results_key(key),
+            FocusPane::WebLive => self.handle_web_live_key(key),
             FocusPane::Reader => self.handle_reader_key(key),
             FocusPane::Search => {}
         }
@@ -1802,6 +1851,45 @@ impl AppState {
             }
             _ => {}
         }
+    }
+
+    fn handle_web_live_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => self.move_live_selection(1),
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.selected_live == 0 && !self.results.is_empty() {
+                    self.focus = FocusPane::Results;
+                } else {
+                    self.move_live_selection(-1);
+                }
+            }
+            KeyCode::Char('g') => {
+                if !self.live_results.is_empty() {
+                    self.selected_live = 0;
+                }
+            }
+            KeyCode::Char('G') => {
+                if !self.live_results.is_empty() {
+                    self.selected_live = self.live_results.len() - 1;
+                }
+            }
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                if let Some(live) = self.live_results.get(self.selected_live).cloned() {
+                    self.status_message =
+                        format!("Fetching & indexing [{}] {}...", live.source, live.title);
+                    self.spawn_fetch_url(live.url, true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn move_live_selection(&mut self, delta: isize) {
+        let total = self.live_results.len();
+        if total == 0 {
+            return;
+        }
+        self.selected_live = (self.selected_live as isize + delta).clamp(0, total as isize - 1) as usize;
     }
 
     fn handle_reader_key(&mut self, key: KeyEvent) {
@@ -2399,8 +2487,26 @@ impl AppState {
     }
 
     fn move_result_selection(&mut self, delta: isize) {
-        let total = self.results.len() + self.live_results.len();
+        let has_separate_live = self.regions.borrow().web_live.height > 0;
+        let total = if has_separate_live {
+            self.results.len()
+        } else {
+            self.results.len() + self.live_results.len()
+        };
         if total == 0 {
+            if has_separate_live && !self.live_results.is_empty() {
+                self.focus = FocusPane::WebLive;
+            }
+            return;
+        }
+        // Moving down past the last local match naturally flows into the Web Live pane below
+        if has_separate_live
+            && delta > 0
+            && self.selected_result + 1 >= total
+            && !self.live_results.is_empty()
+        {
+            self.focus = FocusPane::WebLive;
+            self.selected_live = 0;
             return;
         }
         let next = (self.selected_result as isize + delta).clamp(0, total as isize - 1) as usize;
@@ -2534,7 +2640,7 @@ impl AppState {
         let client = self.http_client.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let result = live_web_search(&client, &query, 8)
+            let result = live_web_search(&client, &query, 10)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx
