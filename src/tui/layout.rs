@@ -1,4 +1,6 @@
-use crate::tui::app::{AppState, FocusPane, LayoutRegions, ResultEntry, ScreenMode, StatusAction};
+use crate::tui::app::{
+    AppState, FocusPane, LayoutRegions, ReaderAction, ResultEntry, ScreenMode, StatusAction,
+};
 use crate::tui::modals::render_modal;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
@@ -706,6 +708,101 @@ fn render_web_live(
     regions.web_live_offset = state.offset();
 }
 
+fn render_reader_toolbar(
+    frame: &mut Frame,
+    area: Rect,
+    app: &AppState,
+    regions: &mut LayoutRegions,
+) {
+    let theme = &app.theme;
+    let can_back = !app.doc_history.is_empty();
+    let can_fwd = !app.doc_forward.is_empty();
+    let can_nav_dir = app.active_doc.is_some();
+    let has_toc = !app.rendered_headings.is_empty();
+    let has_links = !app.rendered_links.is_empty();
+
+    let buttons: &[(&str, ReaderAction, bool)] = &[
+        (" ◀ Back ", ReaderAction::Back, can_back),
+        (" ▶ Fwd ", ReaderAction::Forward, can_fwd),
+        (" ⬆ Up ", ReaderAction::UpDir, can_nav_dir),
+        (" Tree ", ReaderAction::DirTree, can_nav_dir),
+        (" TOC ", ReaderAction::Outline, has_toc),
+        (" Links ", ReaderAction::Links, has_links),
+        (" Find ", ReaderAction::Find, can_nav_dir),
+        (
+            if app.reader_fullscreen {
+                " Split "
+            } else {
+                " Zen "
+            },
+            ReaderAction::ToggleZen,
+            true,
+        ),
+    ];
+
+    let mut spans: Vec<Span> = Vec::with_capacity(buttons.len() * 2 + 2);
+    let mut cursor_x = area.x;
+    let max_x = area.x.saturating_add(area.width);
+
+    for (label, action, enabled) in buttons {
+        let w = label.chars().count() as u16;
+        if cursor_x.saturating_add(w) > max_x {
+            break;
+        }
+        let style = if *enabled {
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.status_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.muted).bg(theme.status_bg)
+        };
+        spans.push(Span::styled(*label, style));
+        regions.reader_buttons.push((
+            Rect {
+                x: cursor_x,
+                y: area.y,
+                width: w,
+                height: 1,
+            },
+            *action,
+        ));
+        cursor_x = cursor_x.saturating_add(w);
+        if cursor_x < max_x {
+            spans.push(Span::styled(" ", Style::default().bg(theme.status_bg)));
+            cursor_x = cursor_x.saturating_add(1);
+        }
+    }
+
+    // Optional right-side breadcrumb showing current folder/repo path
+    let remaining = max_x.saturating_sub(cursor_x) as usize;
+    if remaining >= 12 {
+        if let Some(crumb) = app.active_reader_breadcrumb() {
+            let max_crumb = remaining.saturating_sub(2);
+            let display: String = if crumb.chars().count() > max_crumb {
+                let tail: String = crumb
+                    .chars()
+                    .rev()
+                    .take(max_crumb.saturating_sub(1))
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                format!("…{tail}")
+            } else {
+                crumb
+            };
+            spans.push(Span::styled(
+                format!(" {display}"),
+                Style::default().fg(theme.muted).bg(theme.status_bg),
+            ));
+        }
+    }
+
+    let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.status_bg));
+    frame.render_widget(bar, area);
+}
+
 fn render_reader(
     frame: &mut Frame,
     area: Rect,
@@ -733,15 +830,30 @@ fn render_reader(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    // Reserve 1 top row for clickable Reader navigation controls (`◀ Back`, `▶ Fwd`, `⬆ Up`, `📁 Tree`, `☰ TOC`, `🔗 Links`, `🔍 Find`, `⤢ Zen`)
+    let (toolbar_rect, content_inner) = if inner.height >= 5 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(3)])
+            .split(inner);
+        (Some(split[0]), split[1])
+    } else {
+        (None, inner)
+    };
+
+    if let Some(tb) = toolbar_rect {
+        render_reader_toolbar(frame, tb, app, regions);
+    }
+
     // Reserve 1 bottom row inside Reader when Ctrl+F in-doc search is active
     let (body_inner, find_bar_rect) = if app.in_doc_find_active {
         let split = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(3), Constraint::Length(1)])
-            .split(inner);
+            .split(content_inner);
         (split[0], Some(split[1]))
     } else {
-        (inner, None)
+        (content_inner, None)
     };
 
     // Generous horizontal padding (2 cols) for calm, comfortable reading

@@ -42,6 +42,15 @@ pub struct ContextMenuItem {
     pub action: ContextAction,
 }
 
+/// Single directory or file entry inside the interactive Directory Browser modal.
+#[derive(Debug, Clone)]
+pub struct DirEntryItem {
+    pub name: String,
+    pub path: std::path::PathBuf,
+    pub is_dir: bool,
+    pub is_parent: bool,
+}
+
 /// Active modal overlay state.
 #[derive(Debug, Clone)]
 pub enum ActiveModal {
@@ -95,6 +104,13 @@ pub enum ActiveModal {
         x: u16,
         y: u16,
         items: Vec<ContextMenuItem>,
+        selected: usize,
+    },
+    DirBrowser {
+        repo: String,
+        repo_root: std::path::PathBuf,
+        current_dir: std::path::PathBuf,
+        entries: Vec<DirEntryItem>,
         selected: usize,
     },
     Help,
@@ -186,6 +202,21 @@ pub fn render_modal(
             items,
             selected,
         } => Some(render_context_menu(frame, *x, *y, items, *selected, theme)),
+        ActiveModal::DirBrowser {
+            repo,
+            repo_root,
+            current_dir,
+            entries,
+            selected,
+        } => Some(render_dir_browser_modal(
+            frame,
+            repo,
+            repo_root,
+            current_dir,
+            entries,
+            *selected,
+            theme,
+        )),
         ActiveModal::Help => {
             render_help_modal(frame, theme);
             None
@@ -700,7 +731,7 @@ fn render_references_modal(
     frame.render_widget(Clear, area);
 
     let outer = Block::default()
-        .title(format!(" References ({}) ", links.len()))
+        .title(format!(" Links & References ({}) ", links.len()))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(theme.border_style(true))
@@ -715,7 +746,7 @@ fn render_references_modal(
 
     let mut offset = 0usize;
     if links.is_empty() {
-        let empty = Paragraph::new("No external references found in this document.")
+        let empty = Paragraph::new("No links found in this document.")
             .style(theme.muted_style());
         frame.render_widget(empty, chunks[0]);
     } else {
@@ -723,6 +754,11 @@ fn render_references_modal(
             .iter()
             .enumerate()
             .map(|(i, link)| {
+                let kind_badge = match link.kind {
+                    crate::tui::renderer::LinkKind::External => "↗",
+                    crate::tui::renderer::LinkKind::RelativeDoc => "→",
+                    crate::tui::renderer::LinkKind::Anchor => "↓",
+                };
                 ListItem::new(vec![
                     Line::from(vec![
                         Span::styled(
@@ -730,7 +766,7 @@ fn render_references_modal(
                             Style::default().fg(theme.accent),
                         ),
                         Span::styled(
-                            format!("{} ↗", link.label),
+                            format!("{} {kind_badge}", link.label),
                             Style::default()
                                 .fg(theme.text)
                                 .add_modifier(Modifier::BOLD),
@@ -755,11 +791,108 @@ fn render_references_modal(
 
     let help = Paragraph::new(Line::from(vec![
         Span::styled("Click/Enter", theme.key_badge()),
-        Span::raw(" open  "),
-        Span::styled("f", theme.key_badge()),
-        Span::raw(" fetch into chtsht  "),
+        Span::raw(" open in chtsht  "),
+        Span::styled("o", theme.key_badge()),
+        Span::raw(" browser  "),
         Span::styled("c", theme.key_badge()),
         Span::raw(" copy URL  "),
+        Span::styled("Esc", theme.key_badge()),
+        Span::raw(" close"),
+    ]))
+    .style(theme.muted_style());
+    frame.render_widget(help, chunks[1]);
+    (chunks[0], offset)
+}
+
+fn render_dir_browser_modal(
+    frame: &mut Frame,
+    repo: &str,
+    repo_root: &std::path::Path,
+    current_dir: &std::path::Path,
+    entries: &[DirEntryItem],
+    selected: usize,
+    theme: &ThemePalette,
+) -> (Rect, usize) {
+    let area = centered_rect(76, 74, frame.area());
+    frame.render_widget(Clear, area);
+
+    let rel = current_dir
+        .strip_prefix(repo_root)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let title = if rel.is_empty() {
+        format!(" 📁 {repo}/ ({} items) ", entries.len())
+    } else {
+        format!(" 📁 {repo}/{rel}/ ({} items) ", entries.len())
+    };
+
+    let outer = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(true))
+        .style(Style::default().bg(theme.modal_bg));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Length(1)])
+        .split(inner);
+
+    let mut offset = 0usize;
+    if entries.is_empty() {
+        let empty = Paragraph::new("Directory is empty.").style(theme.muted_style());
+        frame.render_widget(empty, chunks[0]);
+    } else {
+        let items: Vec<ListItem> = entries
+            .iter()
+            .map(|entry| {
+                let (icon, color) = if entry.is_parent {
+                    ("⬅ ", theme.warning)
+                } else if entry.is_dir {
+                    ("📁 ", theme.accent)
+                } else if entry.name.to_ascii_lowercase().ends_with(".md") {
+                    ("📝 ", theme.success)
+                } else {
+                    ("📄 ", theme.text)
+                };
+                let suffix = if entry.is_dir && !entry.is_parent {
+                    "/"
+                } else {
+                    ""
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(icon, Style::default().fg(color)),
+                    Span::styled(
+                        format!("{}{suffix}", entry.name),
+                        Style::default().fg(color).add_modifier(if entry.is_dir {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                    ),
+                ]))
+            })
+            .collect();
+
+        let mut state = ListState::default();
+        state.select(Some(selected.min(entries.len().saturating_sub(1))));
+        let list = List::new(items)
+            .highlight_style(theme.selected_row())
+            .highlight_symbol("▸ ");
+        frame.render_stateful_widget(list, chunks[0], &mut state);
+        offset = state.offset();
+    }
+
+    let help = Paragraph::new(Line::from(vec![
+        Span::styled("Enter", theme.key_badge()),
+        Span::raw(" open  "),
+        Span::styled("Backspace / ←", theme.key_badge()),
+        Span::raw(" parent folder  "),
+        Span::styled("g / G", theme.key_badge()),
+        Span::raw(" top/bottom  "),
         Span::styled("Esc", theme.key_badge()),
         Span::raw(" close"),
     ]))
@@ -942,6 +1075,9 @@ fn render_help_modal(frame: &mut Frame, theme: &ThemePalette) {
         row("Click code / y", "Copy command with vars.toml & {{arg|default}} filled"),
         row("Click img / i", "Open full-resolution Image Lightbox (`I` toggles inline images)"),
         row("Click link / o", "Jump TOC (`↓`), open linked guide (`→`), or web ref (`↗`)"),
+        row("Backspace / [", "Reader: go back to previous document/folder"),
+        row("] / Alt+→", "Reader: go forward in document history"),
+        row("u / d", "Reader: go Up parent folder / open Directory Tree"),
         row("b / B", "Toggle bookmark on active guide / open Bookmarks"),
         row("v", "Edit runtime variables (HOST, LHOST, USER, etc.)"),
         Line::default(),

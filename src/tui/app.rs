@@ -19,7 +19,7 @@ use crate::tui::images::{
     ResolvedImageSource, MAX_CONCURRENT_IMAGE_JOBS,
 };
 use crate::tui::layout::draw;
-use crate::tui::modals::{ActiveModal, ContextAction, ContextMenuItem, VarEditState};
+use crate::tui::modals::{ActiveModal, ContextAction, ContextMenuItem, DirEntryItem, VarEditState};
 use crate::tui::renderer::{
     find_heading_for_anchor, LinkKind, MarkdownRenderer, RenderedCodeBlock, RenderedHeading,
     RenderedImage, RenderedLink, INLINE_IMAGE_ROWS,
@@ -117,6 +117,19 @@ pub enum StatusAction {
     Help,
 }
 
+/// Clickable Reader toolbar controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderAction {
+    Back,
+    Forward,
+    UpDir,
+    DirTree,
+    Outline,
+    Links,
+    Find,
+    ToggleZen,
+}
+
 /// Last rendered bounding boxes and scroll offsets for pixel-accurate mouse hit-testing.
 #[derive(Debug, Clone, Default)]
 pub struct LayoutRegions {
@@ -129,6 +142,7 @@ pub struct LayoutRegions {
     pub web_live_offset: usize,
     pub reader: Rect,
     pub reader_text: Rect,
+    pub reader_buttons: Vec<(Rect, ReaderAction)>,
     pub status_bar: Rect,
     pub home_chips: Vec<(Rect, String)>,
     pub status_buttons: Vec<(Rect, StatusAction)>,
@@ -268,6 +282,7 @@ pub struct AppState {
     pub reader_fullscreen: bool,
     pub pending_anchor: Option<(String, String)>,
     pub doc_history: Vec<(Document, u16)>,
+    pub doc_forward: Vec<(Document, u16)>,
 
     pub in_doc_find_active: bool,
     pub in_doc_find_query: String,
@@ -423,6 +438,7 @@ pub async fn run_tui(
         reader_fullscreen: false,
         pending_anchor: None,
         doc_history: Vec::new(),
+        doc_forward: Vec::new(),
         in_doc_find_active: false,
         in_doc_find_query: String::new(),
         find_matches: Vec::new(),
@@ -1058,14 +1074,15 @@ impl AppState {
     }
 
     fn open_references_modal(&mut self) {
-        let external_links: Vec<RenderedLink> = self
+        let mut seen = HashSet::new();
+        let all_links: Vec<RenderedLink> = self
             .rendered_links
             .iter()
-            .filter(|l| l.kind == LinkKind::External)
+            .filter(|l| seen.insert((l.kind, l.url.clone())))
             .cloned()
             .collect();
         self.modal = ActiveModal::References {
-            links: external_links,
+            links: all_links,
             selected: 0,
         };
     }
@@ -1082,17 +1099,235 @@ impl AppState {
                     self.doc_history.remove(0);
                 }
             }
+            self.doc_forward.clear();
         }
     }
 
     fn navigate_back(&mut self) {
         if let Some((prev_doc, prev_scroll)) = self.doc_history.pop() {
+            if let Some(cur) = self.active_doc.clone() {
+                self.doc_forward.push((cur, self.reader_scroll));
+                if self.doc_forward.len() > 32 {
+                    self.doc_forward.remove(0);
+                }
+            }
             let title = prev_doc.title.clone();
             self.reduce(AppMessage::DocumentLoaded(prev_doc));
             self.reader_scroll = prev_scroll;
-            self.status_message = format!("Back to: {title}");
+            self.status_message = format!("◀ Back: {title}");
         } else {
             self.status_message = "No previous document in history".to_string();
+        }
+    }
+
+    fn navigate_forward(&mut self) {
+        if let Some((next_doc, next_scroll)) = self.doc_forward.pop() {
+            if let Some(cur) = self.active_doc.clone() {
+                self.doc_history.push((cur, self.reader_scroll));
+                if self.doc_history.len() > 32 {
+                    self.doc_history.remove(0);
+                }
+            }
+            let title = next_doc.title.clone();
+            self.reduce(AppMessage::DocumentLoaded(next_doc));
+            self.reader_scroll = next_scroll;
+            self.status_message = format!("▶ Forward: {title}");
+        } else {
+            self.status_message = "No forward document in history".to_string();
+        }
+    }
+
+    pub fn active_reader_breadcrumb(&self) -> Option<String> {
+        let doc = self.active_doc.as_ref()?;
+        let ctx = self.active_image_context();
+        if let Some(src_url) = ctx.page_source_url.as_deref() {
+            if let Ok(parsed) = url::Url::parse(src_url) {
+                let host = parsed.host_str().unwrap_or("");
+                let path = parsed.path().trim_matches('/');
+                if path.is_empty() {
+                    return Some(host.to_string());
+                }
+                return Some(format!("{host}/{path}"));
+            }
+        }
+        let fp = std::path::Path::new(&doc.filepath);
+        if let Some(repo_dir) = ctx.repo_dir.as_deref() {
+            if let Ok(rel) = fp.strip_prefix(repo_dir) {
+                return Some(format!("{}/{}", doc.repo, rel.to_string_lossy().replace('\\', "/")));
+            }
+        }
+        Some(doc.repo.clone())
+    }
+
+    fn execute_reader_action(&mut self, action: ReaderAction) {
+        self.focus = FocusPane::Reader;
+        match action {
+            ReaderAction::Back => self.navigate_back(),
+            ReaderAction::Forward => self.navigate_forward(),
+            ReaderAction::UpDir => self.navigate_up_directory(),
+            ReaderAction::DirTree => self.open_directory_browser(false),
+            ReaderAction::Outline => self.open_outline_modal(),
+            ReaderAction::Links => self.open_references_modal(),
+            ReaderAction::Find => {
+                self.in_doc_find_active = true;
+            }
+            ReaderAction::ToggleZen => {
+                self.reader_fullscreen = !self.reader_fullscreen;
+            }
+        }
+    }
+
+    fn navigate_up_directory(&mut self) {
+        let ctx = self.active_image_context();
+        if let Some(src_url) = ctx.page_source_url.as_deref() {
+            if let Some(parent_url) = compute_parent_web_url(src_url) {
+                self.push_doc_history();
+                self.status_message = format!("⬆ Parent folder: {parent_url}");
+                self.spawn_fetch_url(parent_url, true);
+                return;
+            }
+        }
+        self.open_directory_browser(true);
+    }
+
+    fn open_directory_browser(&mut self, start_at_parent: bool) {
+        let Some(doc) = self.active_doc.clone() else {
+            self.status_message = "Open a document first to browse its directory".to_string();
+            return;
+        };
+
+        // 1. If viewing a web GitHub/GitLab/blog page, jump to parent folder or open Links modal
+        let ctx = self.active_image_context();
+        if let Some(src_url) = ctx.page_source_url.as_deref() {
+            if start_at_parent {
+                if let Some(parent_url) = compute_parent_web_url(src_url) {
+                    self.push_doc_history();
+                    self.status_message = format!("Fetching directory {parent_url}...");
+                    self.spawn_fetch_url(parent_url, true);
+                    return;
+                }
+            } else if let Some(dir_url) = compute_web_tree_url(src_url) {
+                if dir_url != src_url {
+                    self.push_doc_history();
+                    self.status_message = format!("Fetching directory {dir_url}...");
+                    self.spawn_fetch_url(dir_url, true);
+                    return;
+                }
+                // Already viewing a GitHub/GitLab tree folder -> show clickable Links navigator
+                self.open_references_modal();
+                return;
+            } else if !self.rendered_links.is_empty() {
+                self.open_references_modal();
+                return;
+            }
+        }
+
+        // 2. Local repo / notes document -> open interactive Directory Browser modal
+        let fp = std::path::PathBuf::from(&doc.filepath);
+        let Some(mut cur_dir) = fp.parent().map(|p| p.to_path_buf()) else {
+            self.status_message = "No local directory for this document".to_string();
+            return;
+        };
+        if !cur_dir.is_dir() {
+            self.status_message = "Directory not available locally".to_string();
+            return;
+        }
+        let repo_root = ctx
+            .repo_dir
+            .filter(|r| cur_dir.starts_with(r))
+            .unwrap_or_else(|| cur_dir.clone());
+
+        if start_at_parent && cur_dir != repo_root {
+            if let Some(p) = cur_dir.parent() {
+                if p.starts_with(&repo_root) {
+                    cur_dir = p.to_path_buf();
+                }
+            }
+        }
+
+        let entries = read_dir_entries(&cur_dir, &repo_root);
+        let initial_sel = entries
+            .iter()
+            .position(|e| e.path == fp)
+            .unwrap_or(0);
+        self.modal = ActiveModal::DirBrowser {
+            repo: doc.repo,
+            repo_root,
+            current_dir: cur_dir,
+            entries,
+            selected: initial_sel,
+        };
+    }
+
+    fn open_dir_browser_entry(
+        &mut self,
+        repo: String,
+        repo_root: std::path::PathBuf,
+        entry: DirEntryItem,
+    ) {
+        if entry.is_dir {
+            let new_entries = read_dir_entries(&entry.path, &repo_root);
+            self.modal = ActiveModal::DirBrowser {
+                repo,
+                repo_root,
+                current_dir: entry.path,
+                entries: new_entries,
+                selected: 0,
+            };
+            return;
+        }
+
+        // File selected -> try SQLite indexed document first, otherwise read directly from disk!
+        let path_str = entry.path.to_string_lossy().to_string();
+        if let Ok(conn) = open_db(&self.paths.db_path) {
+            if let Ok(Some(target_doc)) =
+                find_document_by_path(&conn, &repo, std::slice::from_ref(&path_str), &[])
+            {
+                self.push_doc_history();
+                self.modal = ActiveModal::None;
+                self.focus = FocusPane::Reader;
+                let title = target_doc.title.clone();
+                self.reduce(AppMessage::DocumentLoaded(target_doc));
+                self.status_message = format!("Opened: {title}");
+                return;
+            }
+        }
+
+        // Fallback: read unindexed local file directly (e.g. solver.py, Dockerfile, Makefile, .txt)
+        match std::fs::read(&entry.path) {
+            Ok(bytes) => {
+                if bytes.len() > 2 * 1024 * 1024 || bytes[..bytes.len().min(1024)].contains(&0u8) {
+                    self.status_message =
+                        format!("Binary or large file ({} bytes): {}", bytes.len(), entry.name);
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&bytes).into_owned();
+                let lower = entry.name.to_ascii_lowercase();
+                let normalized = if lower.ends_with(".md") || lower.ends_with(".markdown") {
+                    raw
+                } else {
+                    let lang = guess_fence_lang_from_name(&entry.name);
+                    format!("# {}\n\n```{lang}\n{}\n```\n", entry.name, raw.trim_end_matches('\n'))
+                };
+                self.push_doc_history();
+                self.modal = ActiveModal::None;
+                self.focus = FocusPane::Reader;
+                let doc = Document {
+                    id: -1,
+                    filepath: path_str,
+                    repo,
+                    category: "files".to_string(),
+                    title: entry.name.clone(),
+                    sha256: String::new(),
+                    normalized,
+                    updated_at: 0,
+                };
+                self.reduce(AppMessage::DocumentLoaded(doc));
+                self.status_message = format!("Opened file: {}", entry.name);
+            }
+            Err(err) => {
+                self.status_message = format!("Failed to read {}: {err}", entry.name);
+            }
         }
     }
 
@@ -1599,6 +1834,13 @@ impl AppState {
                 return;
             }
 
+            for (btn_rect, action) in &regions.reader_buttons {
+                if rect_contains(*btn_rect, col, row) {
+                    self.execute_reader_action(*action);
+                    return;
+                }
+            }
+
             if rect_contains(regions.reader_text, col, row) {
                 self.focus = FocusPane::Reader;
                 let inner_y = row.saturating_sub(regions.reader_text.y) as usize;
@@ -1653,7 +1895,7 @@ impl AppState {
             return;
         }
 
-        // Right-click opens a compact, context-aware floating menu (Copy, Paste, Guided Mode, etc.)
+        // Right-click opens a compact, context-aware floating menu (Copy, Paste, Bookmark, etc.)
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
             self.open_context_menu_at(col, row, &regions);
             return;
@@ -1865,19 +2107,12 @@ impl AppState {
                         if list_offset + (rel_y / 2) < links.len() =>
                     {
                         let idx = list_offset + (rel_y / 2);
-                        let url = links[idx].url.clone();
+                        let link = links[idx].clone();
                         let was_selected = *selected == idx;
                         *selected = idx;
                         if was_selected {
-                            match open_url_in_browser(&url) {
-                                Ok(()) => {
-                                    self.status_message = format!("Opened: {url}");
-                                    self.modal = ActiveModal::None;
-                                }
-                                Err(err) => {
-                                    self.status_message = format!("Open error: {err}");
-                                }
-                            }
+                            self.modal = ActiveModal::None;
+                            self.activate_reader_link(link);
                         }
                     }
                     MouseEventKind::Down(MouseButton::Right)
@@ -1886,8 +2121,43 @@ impl AppState {
                         let idx = list_offset + (rel_y / 2);
                         let url = links[idx].url.clone();
                         self.modal = ActiveModal::None;
-                        self.status_message = format!("Fetching & indexing {url}...");
-                        self.spawn_fetch_url(url, true);
+                        match open_url_in_browser(&url) {
+                            Ok(()) => {
+                                self.status_message = format!("Opened in browser: {url}");
+                            }
+                            Err(err) => {
+                                self.status_message = format!("Open error: {err}");
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ActiveModal::DirBrowser {
+                repo,
+                repo_root,
+                entries,
+                selected,
+                ..
+            } => {
+                if entries.is_empty() {
+                    return;
+                }
+                match mouse.kind {
+                    MouseEventKind::ScrollDown => {
+                        *selected = (*selected + 1) % entries.len();
+                    }
+                    MouseEventKind::ScrollUp => {
+                        *selected = (*selected + entries.len() - 1) % entries.len();
+                    }
+                    MouseEventKind::Down(MouseButton::Left)
+                        if list_offset + rel_y < entries.len() =>
+                    {
+                        let idx = list_offset + rel_y;
+                        let entry = entries[idx].clone();
+                        let repo_c = repo.clone();
+                        let root_c = repo_root.clone();
+                        self.open_dir_browser_entry(repo_c, root_c, entry);
                     }
                     _ => {}
                 }
@@ -2358,6 +2628,21 @@ impl AppState {
             KeyCode::Backspace | KeyCode::Char('[') => {
                 self.navigate_back();
             }
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.navigate_back();
+            }
+            KeyCode::Char(']') => {
+                self.navigate_forward();
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.navigate_forward();
+            }
+            KeyCode::Char('u') => {
+                self.navigate_up_directory();
+            }
+            KeyCode::Char('d') => {
+                self.open_directory_browser(false);
+            }
             KeyCode::Left | KeyCode::Char('h') => {
                 self.focus = FocusPane::Results;
             }
@@ -2765,11 +3050,16 @@ impl AppState {
                     }
                     self.modal = ActiveModal::References { links, selected };
                 }
-                KeyCode::Enter | KeyCode::Char('o') => {
+                KeyCode::Enter => {
+                    if let Some(link) = links.get(selected).cloned() {
+                        self.activate_reader_link(link);
+                    }
+                }
+                KeyCode::Char('o') => {
                     if let Some(link) = links.get(selected) {
                         match open_url_in_browser(&link.url) {
                             Ok(()) => {
-                                self.status_message = format!("Opened: {}", link.url);
+                                self.status_message = format!("Opened in browser: {}", link.url);
                             }
                             Err(err) => {
                                 self.status_message = format!("Open error: {err}");
@@ -2779,6 +3069,7 @@ impl AppState {
                 }
                 KeyCode::Char('f') => {
                     if let Some(link) = links.get(selected) {
+                        self.push_doc_history();
                         self.status_message = format!("Fetching & indexing {}...", link.url);
                         self.spawn_fetch_url(link.url.clone(), true);
                     }
@@ -2797,6 +3088,97 @@ impl AppState {
                 }
                 _ => {
                     self.modal = ActiveModal::References { links, selected };
+                }
+            },
+            ActiveModal::DirBrowser {
+                repo,
+                repo_root,
+                current_dir,
+                entries,
+                mut selected,
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !entries.is_empty() {
+                        selected = (selected + 1) % entries.len();
+                    }
+                    self.modal = ActiveModal::DirBrowser {
+                        repo,
+                        repo_root,
+                        current_dir,
+                        entries,
+                        selected,
+                    };
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if !entries.is_empty() {
+                        selected = (selected + entries.len() - 1) % entries.len();
+                    }
+                    self.modal = ActiveModal::DirBrowser {
+                        repo,
+                        repo_root,
+                        current_dir,
+                        entries,
+                        selected,
+                    };
+                }
+                KeyCode::Char('g') | KeyCode::Home => {
+                    self.modal = ActiveModal::DirBrowser {
+                        repo,
+                        repo_root,
+                        current_dir,
+                        entries,
+                        selected: 0,
+                    };
+                }
+                KeyCode::Char('G') | KeyCode::End => {
+                    let last = entries.len().saturating_sub(1);
+                    self.modal = ActiveModal::DirBrowser {
+                        repo,
+                        repo_root,
+                        current_dir,
+                        entries,
+                        selected: last,
+                    };
+                }
+                KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
+                    if current_dir != repo_root {
+                        if let Some(parent) = current_dir.parent() {
+                            if parent.starts_with(&repo_root) {
+                                let new_dir = parent.to_path_buf();
+                                let new_entries = read_dir_entries(&new_dir, &repo_root);
+                                self.modal = ActiveModal::DirBrowser {
+                                    repo,
+                                    repo_root,
+                                    current_dir: new_dir,
+                                    entries: new_entries,
+                                    selected: 0,
+                                };
+                                return;
+                            }
+                        }
+                    }
+                    self.modal = ActiveModal::DirBrowser {
+                        repo,
+                        repo_root,
+                        current_dir,
+                        entries,
+                        selected,
+                    };
+                }
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                    if let Some(entry) = entries.get(selected).cloned() {
+                        self.open_dir_browser_entry(repo, repo_root, entry);
+                    }
+                }
+                _ => {
+                    self.modal = ActiveModal::DirBrowser {
+                        repo,
+                        repo_root,
+                        current_dir,
+                        entries,
+                        selected,
+                    };
                 }
             },
             ActiveModal::Outline {
@@ -3356,6 +3738,171 @@ fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
         && x < rect.x.saturating_add(rect.width)
         && y >= rect.y
         && y < rect.y.saturating_add(rect.height)
+}
+
+/// List sorted directory entries (parent `..`, folders first, then Markdown, then other files)
+/// inside a local repository or notes folder for the interactive Directory Browser modal.
+fn read_dir_entries(dir: &std::path::Path, repo_root: &std::path::Path) -> Vec<DirEntryItem> {
+    let mut out = Vec::new();
+    if dir != repo_root {
+        if let Some(parent) = dir.parent() {
+            if parent.starts_with(repo_root) {
+                out.push(DirEntryItem {
+                    name: ".. (Parent folder)".to_string(),
+                    path: parent.to_path_buf(),
+                    is_dir: true,
+                    is_parent: true,
+                });
+            }
+        }
+    }
+
+    let mut children: Vec<DirEntryItem> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let is_dir = path.is_dir();
+            children.push(DirEntryItem {
+                name,
+                path,
+                is_dir,
+                is_parent: false,
+            });
+        }
+    }
+
+    children.sort_by(|a, b| {
+        let rank = |it: &DirEntryItem| -> u8 {
+            if it.is_dir {
+                0
+            } else if it.name.to_ascii_lowercase().ends_with(".md") {
+                1
+            } else {
+                2
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+
+    out.extend(children);
+    out
+}
+
+/// Compute the parent folder URL for GitHub/GitLab/hierarchical web URLs (for Reader `⬆ Up`).
+fn compute_parent_web_url(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let segs: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+
+    if (host == "github.com" || host == "www.github.com") && segs.len() >= 4 {
+        let owner = segs[0];
+        let repo = segs[1];
+        if matches!(segs[2], "blob" | "tree" | "raw") {
+            let branch = segs[3];
+            if segs.len() <= 5 {
+                return Some(format!("https://github.com/{owner}/{repo}"));
+            }
+            let parent_path = segs[4..segs.len() - 1].join("/");
+            return Some(format!(
+                "https://github.com/{owner}/{repo}/tree/{branch}/{parent_path}"
+            ));
+        }
+        return Some(format!("https://github.com/{owner}/{repo}"));
+    }
+
+    if (host == "gitlab.com" || host == "www.gitlab.com") && segs.len() >= 5 {
+        let owner = segs[0];
+        let repo = segs[1];
+        if segs[2] == "-" && matches!(segs[3], "blob" | "tree" | "raw") {
+            let branch = segs[4];
+            if segs.len() <= 6 {
+                return Some(format!("https://gitlab.com/{owner}/{repo}"));
+            }
+            let parent_path = segs[5..segs.len() - 1].join("/");
+            return Some(format!(
+                "https://gitlab.com/{owner}/{repo}/-/tree/{branch}/{parent_path}"
+            ));
+        }
+    }
+
+    // Generic hierarchical URL (GitBook, HackTricks, docs sites): strip last path segment
+    if segs.len() >= 2 {
+        let parent_path = segs[..segs.len() - 1].join("/");
+        return Some(format!("{}://{host}/{parent_path}/", parsed.scheme()));
+    }
+    None
+}
+
+/// Compute the containing GitHub/GitLab directory tree URL for a file blob (for Reader `📁 Tree`).
+fn compute_web_tree_url(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let segs: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+
+    if host == "github.com" || host == "www.github.com" {
+        if segs.len() == 2 {
+            return Some(raw_url.to_string());
+        }
+        if segs.len() >= 4 && segs[2] == "tree" {
+            return Some(raw_url.to_string());
+        }
+        if segs.len() >= 5 && matches!(segs[2], "blob" | "raw") {
+            let owner = segs[0];
+            let repo = segs[1];
+            let branch = segs[3];
+            if segs.len() == 5 {
+                return Some(format!("https://github.com/{owner}/{repo}"));
+            }
+            let dir_path = segs[4..segs.len() - 1].join("/");
+            return Some(format!(
+                "https://github.com/{owner}/{repo}/tree/{branch}/{dir_path}"
+            ));
+        }
+    }
+    None
+}
+
+fn guess_fence_lang_from_name(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower == "dockerfile" {
+        return "dockerfile";
+    }
+    if lower == "makefile" {
+        return "makefile";
+    }
+    match lower.rsplit('.').next().unwrap_or("") {
+        "py" => "python",
+        "rs" => "rust",
+        "go" => "go",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "hpp" => "cpp",
+        "js" => "javascript",
+        "ts" => "typescript",
+        "sh" | "bash" | "zsh" => "bash",
+        "ps1" => "powershell",
+        "rb" => "ruby",
+        "php" => "php",
+        "java" => "java",
+        "sql" => "sql",
+        "yml" | "yaml" => "yaml",
+        "json" => "json",
+        "toml" => "toml",
+        "xml" | "html" => "html",
+        "css" => "css",
+        _ => "text",
+    }
 }
 
 /// Decide whether clicking an external link in the Reader should fetch & render it inside `chtsht`

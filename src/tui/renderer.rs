@@ -13,7 +13,7 @@ use syntect::util::LinesWithEndings;
 pub const INLINE_IMAGE_ROWS: usize = 12;
 
 /// Classification of a clickable link inside the Markdown Reader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LinkKind {
     /// External `http://` or `https://` URL (opens in browser / right-click fetches in-app).
     External,
