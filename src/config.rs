@@ -428,6 +428,17 @@ pub struct RuntimeVars {
     pub vars: BTreeMap<String, String>,
 }
 
+/// Optional local-only API keys stored in `~/.config/chtsht/secrets.toml` (chmod 600, never committed).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppSecrets {
+    #[serde(default)]
+    pub tavily_api_key: Option<String>,
+    #[serde(default)]
+    pub google_api_key: Option<String>,
+    #[serde(default)]
+    pub google_cse_id: Option<String>,
+}
+
 /// Resolved XDG filesystem paths for `chtsht`.
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -439,6 +450,7 @@ pub struct AppPaths {
     pub repos_toml: PathBuf,
     pub feeds_toml: PathBuf,
     pub vars_toml: PathBuf,
+    pub secrets_toml: PathBuf,
     pub theme_file: PathBuf,
     pub last_sync_file: PathBuf,
     pub update_check_file: PathBuf,
@@ -476,6 +488,7 @@ impl AppPaths {
         let repos_toml = config_dir.join("repos.toml");
         let feeds_toml = config_dir.join("feeds.toml");
         let vars_toml = config_dir.join("vars.toml");
+        let secrets_toml = config_dir.join("secrets.toml");
         let theme_file = config_dir.join("theme");
         let last_sync_file = data_dir.join("last_sync");
         let update_check_file = data_dir.join("update_check.json");
@@ -490,6 +503,7 @@ impl AppPaths {
             repos_toml,
             feeds_toml,
             vars_toml,
+            secrets_toml,
             theme_file,
             last_sync_file,
             update_check_file,
@@ -534,6 +548,42 @@ impl AppPaths {
         let content = toml::to_string_pretty(vars)?;
         fs::write(&self.vars_toml, content)?;
         Ok(())
+    }
+
+    /// Load optional API keys from `~/.config/chtsht/secrets.toml` (returns defaults if absent).
+    pub fn load_secrets(&self) -> AppSecrets {
+        fs::read_to_string(&self.secrets_toml)
+            .ok()
+            .and_then(|s| toml::from_str::<AppSecrets>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// Save API keys to `~/.config/chtsht/secrets.toml` with restrictive `0600` permissions on Unix.
+    #[allow(dead_code)]
+    pub fn save_secrets(&self, secrets: &AppSecrets) -> Result<()> {
+        let content = toml::to_string_pretty(secrets)?;
+        fs::write(&self.secrets_toml, content)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.secrets_toml, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    /// Resolve Tavily API key (`TAVILY_API_KEY` env var takes precedence over `secrets.toml`).
+    pub fn resolve_tavily_api_key(&self) -> Option<(String, &'static str)> {
+        if let Ok(env_key) = std::env::var("TAVILY_API_KEY") {
+            let trimmed = env_key.trim();
+            if !trimmed.is_empty() {
+                return Some((trimmed.to_string(), "env"));
+            }
+        }
+        self.load_secrets()
+            .tavily_api_key
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .map(|k| (k, "secrets.toml"))
     }
 
     pub fn load_theme_id(&self) -> String {

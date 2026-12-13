@@ -909,10 +909,10 @@ fn render_help_modal(frame: &mut Frame, theme: &ThemePalette) {
         row("v", "Edit runtime variables (HOST, LHOST, USER, etc.)"),
         Line::default(),
         section("Search Operators & Live Web"),
-        row("Ctrl+G", "Dedicated live search (0xdf + Wikipedia + Google + GitHub)"),
+        row("Ctrl+G", "Dedicated live search (Tavily + 0xdf + Wikipedia + DDG + GitHub)"),
         row("cat: / repo:", "Filter by topic or repo (e.g. cat:techniques, repo:arsenal-ng)"),
         row("year: / type:", "Filter CTF writeups (e.g. year:2024 type:pwn heap)"),
-        row("wiki / 0xdf", "Live search only Wikipedia or only 0xdf"),
+        row("tavily / wiki", "Live search only Tavily, Wikipedia, or `0xdf`"),
         row("T / S / C / w", "Cycle theme / Sync repos / Crawl feeds / Fetch URL"),
         Line::default(),
         Line::from(Span::styled(

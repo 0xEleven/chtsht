@@ -504,6 +504,7 @@ fn render_results(
             }
             ResultEntry::Live(live) => {
                 let badge_color = match live.source.as_str() {
+                    "Tavily" => theme.accent,
                     "0xdf" => theme.success,
                     "Wikipedia" => theme.inline_code_fg,
                     "Google" => theme.accent,

@@ -467,6 +467,14 @@ fn run_cli_doctor(paths: &AppPaths) -> anyhow::Result<()> {
         }
     );
     println!("  theme      : {}", paths.load_theme_id());
+    let tavily_status = match paths.resolve_tavily_api_key() {
+        Some((_, source)) => format!("configured ({source})"),
+        None => format!(
+            "not configured (set TAVILY_API_KEY or {})",
+            paths.secrets_toml.display()
+        ),
+    };
+    println!("  tavily     : {tavily_status}");
 
     let conn = open_db(&paths.db_path)?;
     let docs = count_documents(&conn)?;

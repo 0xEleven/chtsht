@@ -1,11 +1,13 @@
+use crate::config::AppPaths;
 use crate::core::models::LiveSearchResult;
 use crate::core::search::rrf_scores;
 use crate::error::Result;
 use reqwest::Client;
 use scraper::{Html, Selector};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::sync::{Mutex, OnceCell};
 use tracing::debug;
 use url::Url;
@@ -35,12 +37,12 @@ struct ZeroXdfEntry {
 
 static ZEROXDF_INDEX: OnceCell<Vec<ZeroXdfEntry>> = OnceCell::const_new();
 
-/// Perform on-demand real-time search across 0xdf (HTB writeups + cheatsheets),
-/// Wikipedia, Google (Custom Search API when configured + public Google News RSS),
+/// Perform on-demand real-time search across Tavily (when configured via `TAVILY_API_KEY` or
+/// `~/.config/chtsht/secrets.toml`), 0xdf (HTB writeups + cheatsheets), Wikipedia, Google,
 /// DuckDuckGo HTML, and GitHub repositories — fused via Reciprocal Rank Fusion (RRF)
 /// with an LRU query cache.
 ///
-/// Prefix a query with `0xdf ` or `wiki ` to restrict live search to that source.
+/// Prefix a query with `tavily `, `0xdf `, or `wiki ` to restrict live search to that source.
 pub async fn live_web_search(
     client: &Client,
     query: &str,
@@ -57,6 +59,15 @@ pub async fn live_web_search(
         if let Some((_, cached)) = cache.iter().find(|(k, _)| k == &cache_key) {
             return Ok(cached.clone());
         }
+    }
+
+    if let Some(rest) = strip_tavily_prefix(trimmed) {
+        if rest.is_empty() {
+            return Ok(Vec::new());
+        }
+        let res = search_tavily(client, rest, limit).await?;
+        cache_live_results(cache_key, &res).await;
+        return Ok(res);
     }
 
     if let Some(rest) = strip_0xdf_prefix(trimmed) {
@@ -78,7 +89,8 @@ pub async fn live_web_search(
     }
 
     let oxdf_limit = (limit / 2).clamp(4, 8);
-    let (oxdf_res, wiki_res, google_res, ddg_res, gh_res) = tokio::join!(
+    let (tavily_res, oxdf_res, wiki_res, google_res, ddg_res, gh_res) = tokio::join!(
+        search_tavily(client, trimmed, limit.min(8)),
         search_0xdf(client, trimmed, oxdf_limit),
         search_wikipedia(client, trimmed, limit.min(6)),
         search_google(client, trimmed, limit.min(6)),
@@ -86,6 +98,13 @@ pub async fn live_web_search(
         search_github_repos(client, trimmed, limit.min(6))
     );
 
+    let tavily_items = match tavily_res {
+        Ok(items) => items,
+        Err(err) => {
+            debug!(error = %err, "Tavily live search failed");
+            Vec::new()
+        }
+    };
     let oxdf_items = match oxdf_res {
         Ok(items) => items,
         Err(err) => {
@@ -123,6 +142,7 @@ pub async fn live_web_search(
     };
 
     let combined = fuse_live_results_rrf(
+        tavily_items,
         oxdf_items,
         wiki_items,
         google_items,
@@ -132,6 +152,17 @@ pub async fn live_web_search(
     );
     cache_live_results(cache_key, &combined).await;
     Ok(combined)
+}
+
+fn strip_tavily_prefix(query: &str) -> Option<&str> {
+    let lower = query.to_ascii_lowercase();
+    if lower.starts_with("tavily ") || lower.starts_with("tavily:") {
+        Some(query[7..].trim())
+    } else if lower.starts_with("tvly ") || lower.starts_with("tvly:") {
+        Some(query[5..].trim())
+    } else {
+        None
+    }
 }
 
 fn strip_wiki_prefix(query: &str) -> Option<&str> {
@@ -161,6 +192,7 @@ async fn cache_live_results(key: String, results: &[LiveSearchResult]) {
 
 /// Fuse multi-engine web results with Reciprocal Rank Fusion (RRF, k=60) + domain authority boost.
 fn fuse_live_results_rrf(
+    tavily: Vec<LiveSearchResult>,
     oxdf: Vec<LiveSearchResult>,
     wiki: Vec<LiveSearchResult>,
     google: Vec<LiveSearchResult>,
@@ -168,6 +200,7 @@ fn fuse_live_results_rrf(
     gh: Vec<LiveSearchResult>,
     limit: usize,
 ) -> Vec<LiveSearchResult> {
+    let tavily_keys: Vec<String> = tavily.iter().map(|r| canonical_url_key(&r.url)).collect();
     let oxdf_keys: Vec<String> = oxdf.iter().map(|r| canonical_url_key(&r.url)).collect();
     let wiki_keys: Vec<String> = wiki.iter().map(|r| canonical_url_key(&r.url)).collect();
     let google_keys: Vec<String> = google.iter().map(|r| canonical_url_key(&r.url)).collect();
@@ -175,6 +208,7 @@ fn fuse_live_results_rrf(
     let gh_keys: Vec<String> = gh.iter().map(|r| canonical_url_key(&r.url)).collect();
 
     let fused = rrf_scores(&[
+        (&tavily_keys, 1.55),
         (&oxdf_keys, 1.50),
         (&wiki_keys, 1.40),
         (&ddg_keys, 1.30),
@@ -183,7 +217,14 @@ fn fuse_live_results_rrf(
     ]);
 
     let mut by_key: HashMap<String, LiveSearchResult> = HashMap::new();
-    for item in oxdf.into_iter().chain(wiki).chain(ddg).chain(google).chain(gh) {
+    for item in tavily
+        .into_iter()
+        .chain(oxdf)
+        .chain(wiki)
+        .chain(ddg)
+        .chain(google)
+        .chain(gh)
+    {
         let key = canonical_url_key(&item.url);
         by_key.entry(key).or_insert(item);
     }
@@ -199,6 +240,114 @@ fn fuse_live_results_rrf(
 
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
     ranked.into_iter().take(limit).map(|(_, r)| r).collect()
+}
+
+#[derive(Debug, Serialize)]
+struct TavilySearchRequest<'a> {
+    query: &'a str,
+    search_depth: &'static str,
+    topic: &'static str,
+    max_results: usize,
+    include_answer: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct TavilySearchResponse {
+    #[serde(default)]
+    results: Vec<TavilySearchItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TavilySearchItem {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    content: String,
+}
+
+fn resolve_tavily_key() -> Option<String> {
+    if let Ok(env_key) = std::env::var("TAVILY_API_KEY") {
+        let trimmed = env_key.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    AppPaths::resolve()
+        .ok()
+        .and_then(|p| p.resolve_tavily_api_key())
+        .map(|(key, _)| key)
+}
+
+/// Query Tavily Search REST API (`POST https://api.tavily.com/search`) when `TAVILY_API_KEY`
+/// or `~/.config/chtsht/secrets.toml` (`tavily_api_key`) is configured.
+async fn search_tavily(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<LiveSearchResult>> {
+    let Some(api_key) = resolve_tavily_key() else {
+        return Ok(Vec::new());
+    };
+
+    let payload = TavilySearchRequest {
+        query,
+        search_depth: "basic",
+        topic: "general",
+        max_results: limit.clamp(1, 10),
+        include_answer: false,
+    };
+    let body = serde_json::to_string(&payload)?;
+
+    let text = client
+        .post("https://api.tavily.com/search")
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .bearer_auth(api_key)
+        .timeout(Duration::from_secs(8))
+        .body(body)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+
+    Ok(parse_tavily_json(&text, limit))
+}
+
+fn parse_tavily_json(json_str: &str, limit: usize) -> Vec<LiveSearchResult> {
+    let Ok(parsed) = serde_json::from_str::<TavilySearchResponse>(json_str) else {
+        return Vec::new();
+    };
+
+    parsed
+        .results
+        .into_iter()
+        .filter_map(|item| {
+            let url = item.url.trim().to_string();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return None;
+            }
+            let title = item.title.trim().to_string();
+            let display_title = if title.is_empty() { url.clone() } else { title };
+            let snippet: String = item
+                .content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(220)
+                .collect();
+            Some(LiveSearchResult {
+                title: display_title,
+                url,
+                snippet,
+                source: "Tavily".to_string(),
+            })
+        })
+        .take(limit)
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -899,5 +1048,15 @@ mod tests {
         assert_eq!(hits[0].source, "Wikipedia");
         assert_eq!(hits[0].url, "https://en.wikipedia.org/wiki/Kerberos_(protocol)");
         assert!(hits[0].snippet.contains("Kerberos is a computer-network"));
+    }
+
+    #[test]
+    fn parses_tavily_search_json() {
+        let json = r#"{"query":"kerberoasting","results":[{"title":"Kerberoasting - HackTricks","url":"https://book.hacktricks.wiki/en/windows-hardening/active-directory-methodology/kerberoast.html","content":"Kerberoasting abuses TGS tickets encrypted with service account NTLM hashes.","score":0.95}]}"#;
+        let hits = parse_tavily_json(json, 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source, "Tavily");
+        assert_eq!(hits[0].title, "Kerberoasting - HackTricks");
+        assert!(hits[0].snippet.contains("TGS tickets"));
     }
 }
