@@ -158,8 +158,10 @@ pub fn parse_and_sanitize_query(raw: &str) -> ParsedQuery {
     let mut tokens = Vec::new();
     let mut plain_words = Vec::new();
     let mut content_terms = Vec::new();
+    let mut scored_candidates: Vec<(i32, String)> = Vec::new();
+    let mut seen_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    for part in raw.split_whitespace() {
+    for (word_idx, part) in raw.split_whitespace().enumerate() {
         if let Some(val) = part
             .strip_prefix("cat:")
             .or_else(|| part.strip_prefix("category:"))
@@ -175,7 +177,6 @@ pub fn parse_and_sanitize_query(raw: &str) -> ParsedQuery {
             }
             continue;
         }
-        // ctfsearch-style inline filters: `year:2024`, `type:pwn`, `event:defcon`
         if let Some(val) = part.strip_prefix("year:") {
             let clean: String = val.chars().filter(|c| c.is_ascii_digit()).collect();
             if !clean.is_empty() {
@@ -196,29 +197,105 @@ pub fn parse_and_sanitize_query(raw: &str) -> ParsedQuery {
             continue;
         }
 
-        // Strip characters that break FTS5 syntax while retaining alphanumerics and underscores
-        let cleaned: String = part
-            .chars()
-            .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+        // Preserve hyphenated compounds like `sql-injection` on short queries, while splitting
+        // email/domain/possessive punctuation (`sales@unlockyourmind.gal`, `enemy's`, `it's`)
+        // the exact same way SQLite FTS5 `unicode61` tokenizes them!
+        let has_special_sep = part.contains('@')
+            || part.contains('.')
+            || part.contains('\'')
+            || part.contains('/')
+            || part.contains(':');
+        let sub_parts: Vec<&str> = if has_special_sep {
+            part.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            let cleaned_slice = part.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+            if cleaned_slice.is_empty() {
+                Vec::new()
+            } else {
+                vec![cleaned_slice]
+            }
+        };
+
+        let is_email_or_domain = part.contains('@') || (part.contains('.') && part.len() >= 8);
+        let is_hyphenated = part.contains('-') && part.len() >= 6;
+
+        for sub in sub_parts {
+            let cleaned: String = sub
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            let trimmed = cleaned.trim_matches('-');
+            // Drop lone `'s` possessive fragments produced by splitting `enemy's` / `it's`
+            if trimmed.is_empty() || (has_special_sep && trimmed.len() == 1 && trimmed.eq_ignore_ascii_case("s")) {
+                continue;
+            }
+
+            let lower = trimmed.to_ascii_lowercase();
+            plain_words.push(lower.clone());
+            if !is_stopword(&lower) && lower.len() >= 2 {
+                content_terms.push(lower.clone());
+
+                // Score fingerprint uniqueness for long pasted queries (challenge descriptions / logs)
+                if seen_lower.insert(lower.clone()) {
+                    let mut weight = lower.len().min(16) as i32;
+                    if is_email_or_domain && lower.len() >= 4 {
+                        weight += 24;
+                    }
+                    if trimmed.len() >= 3
+                        && trimmed.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                        && trimmed.chars().any(|c| c.is_ascii_uppercase())
+                    {
+                        weight += 22; // ALL-CAPS acronyms like DDOIS, ADCS, NTLM
+                    } else if word_idx > 0
+                        && trimmed.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        && trimmed.len() >= 4
+                    {
+                        weight += 10; // Mid-sentence proper nouns like Klaus, Federation, Intergalactic
+                    }
+                    if is_hyphenated {
+                        weight += 8;
+                    }
+                    if lower.chars().any(|c| c.is_ascii_digit()) {
+                        weight += 8;
+                    }
+                    scored_candidates.push((weight, lower.clone()));
+                }
+            }
+
+            if let Some(expanded) = expand_security_alias(trimmed) {
+                tokens.push(expanded.to_string());
+            } else {
+                let escaped = trimmed.replace('"', "\"\"");
+                tokens.push(format!("\"{escaped}\"*"));
+            }
+        }
+    }
+
+    // Long pasted query mode (> 8 content words, e.g., full CTF challenge description or error log):
+    // Distill to the highest-signal fingerprint terms so FTS5 runs in <10ms instead of stalling!
+    if content_terms.len() > 8 && !scored_candidates.is_empty() {
+        scored_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let top_strict: Vec<String> = scored_candidates
+            .iter()
+            .take(4)
+            .map(|(_, t)| format!("\"{}\"*", t.replace('"', "\"\"")))
+            .collect();
+        let top_relaxed: Vec<String> = scored_candidates
+            .iter()
+            .take(8)
+            .map(|(_, t)| format!("\"{}\"*", t.replace('"', "\"\"")))
             .collect();
 
-        let trimmed = cleaned.trim_matches('-');
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let lower = trimmed.to_ascii_lowercase();
-        plain_words.push(lower.clone());
-        if !is_stopword(&lower) {
-            content_terms.push(lower);
-        }
-
-        if let Some(expanded) = expand_security_alias(trimmed) {
-            tokens.push(expanded.to_string());
-        } else {
-            let escaped = trimmed.replace('"', "\"\"");
-            tokens.push(format!("\"{escaped}\"*"));
-        }
+        return ParsedQuery {
+            fts_expr: Some(top_strict.join(" AND ")),
+            relaxed_fts_expr: Some(top_relaxed.join(" OR ")),
+            exact_phrase: None, // Never run 600-char LIKE scans on huge pasted paragraphs
+            content_terms,
+            category,
+            repo,
+        };
     }
 
     let fts_expr = if tokens.is_empty() {
@@ -227,13 +304,12 @@ pub fn parse_and_sanitize_query(raw: &str) -> ParsedQuery {
         Some(tokens.join(" AND "))
     };
 
-    // Build relaxed OR + concept-expansion query for Google-style deep recall when strict AND is sparse
     let joined_plain = plain_words.join(" ");
     let mut relaxed_clauses: Vec<String> = Vec::new();
     if let Some(concept) = expand_phrase_concepts(&joined_plain) {
         relaxed_clauses.push(concept.to_string());
     }
-    for term in &content_terms {
+    for term in content_terms.iter().take(10) {
         if term.len() < 2 {
             continue;
         }
@@ -244,14 +320,14 @@ pub fn parse_and_sanitize_query(raw: &str) -> ParsedQuery {
             relaxed_clauses.push(format!("\"{escaped}\"*"));
         }
     }
-    let relaxed_fts_expr = if relaxed_clauses.len() >= 2 || expand_phrase_concepts(&joined_plain).is_some()
-    {
-        Some(relaxed_clauses.join(" OR "))
-    } else {
-        None
-    };
+    let relaxed_fts_expr =
+        if relaxed_clauses.len() >= 2 || expand_phrase_concepts(&joined_plain).is_some() {
+            Some(relaxed_clauses.join(" OR "))
+        } else {
+            None
+        };
 
-    let exact_phrase = if plain_words.len() >= 2 {
+    let exact_phrase = if plain_words.len() >= 2 && joined_plain.len() <= 80 {
         Some(joined_plain)
     } else {
         None
@@ -264,6 +340,62 @@ pub fn parse_and_sanitize_query(raw: &str) -> ParsedQuery {
         content_terms,
         category,
         repo,
+    }
+}
+
+/// Distill a long pasted paragraph (> 10 words / > 90 chars) into a crisp ~6-term fingerprint
+/// query suitable for fast external web APIs (Tavily, Reddit, X, GitHub, Wikipedia).
+pub fn distill_query_for_web(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 90 && trimmed.split_whitespace().count() <= 10 {
+        return trimmed.to_string();
+    }
+
+    let mut scored: Vec<(i32, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for (idx, part) in trimmed.split_whitespace().enumerate() {
+        let clean_outer = part.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '!' | '?' | '.')
+        });
+        if clean_outer.len() < 3 {
+            continue;
+        }
+        let lower = clean_outer.to_ascii_lowercase();
+        if is_stopword(&lower) || !seen.insert(lower.clone()) {
+            continue;
+        }
+        let mut weight = clean_outer.len().min(18) as i32;
+        if clean_outer.contains('@') || (clean_outer.contains('.') && clean_outer.len() >= 8) {
+            weight += 30;
+        }
+        if clean_outer.len() >= 3
+            && clean_outer
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && clean_outer.chars().any(|c| c.is_ascii_uppercase())
+        {
+            weight += 24;
+        } else if idx > 0
+            && clean_outer
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase())
+        {
+            weight += 12;
+        }
+        if clean_outer.contains('-') {
+            weight += 10;
+        }
+        scored.push((weight, clean_outer.to_string()));
+    }
+
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let terms: Vec<String> = scored.into_iter().take(6).map(|(_, t)| t).collect();
+    if terms.is_empty() {
+        trimmed.chars().take(80).collect()
+    } else {
+        terms.join(" ")
     }
 }
 
@@ -293,7 +425,7 @@ pub fn search_documents(
             .map(|p| format!("%{p}%"));
         let raw_title_like = {
             let trimmed = raw_query.trim().to_ascii_lowercase();
-            if trimmed.len() >= 3 && !trimmed.contains(':') {
+            if trimmed.len() >= 3 && trimmed.len() <= 80 && !trimmed.contains(':') {
                 Some(format!("%{trimmed}%"))
             } else {
                 None
@@ -310,9 +442,23 @@ pub fn search_documents(
             limit_i64,
         )?;
 
+        // Stage 1b: Fast filepath/folder-name match for short queries (surfaces local challenge
+        // folders like `.../Free Services/writeup.md` even if the file's H1 says `# Writeup`!)
+        if let Some(path_pat) = raw_title_like.as_deref() {
+            let path_hits = search_by_filepath(
+                conn,
+                path_pat,
+                effective_cat.as_deref(),
+                effective_repo.as_deref(),
+                20,
+            )?;
+            if !path_hits.is_empty() {
+                hits = fuse_search_hits_rrf(path_hits, hits, limit);
+            }
+        }
+
         // Stage 2 (Google-style deep recall): if strict AND returned fewer than 20 hits AND we have
-        // a relaxed OR / concept-expanded expression, run it and fuse via RRF so searching
-        // "malicious document analysis" surfaces Office/PDF/VBA/oledump guides too!
+        // a relaxed OR / concept-expanded expression, run it and fuse via RRF.
         if hits.len() < 20 {
             if let Some(relaxed_expr) = parsed.relaxed_fts_expr.as_deref() {
                 let relaxed_hits = run_fts_query(
@@ -330,8 +476,9 @@ pub fn search_documents(
             }
         }
 
-        // Stage 3: Typo-tolerant & substring title fallback when recall is still low
-        if hits.len() < 10 {
+        // Stage 3: Typo-tolerant title fallback ONLY on short queries (<= 5 terms) so pasting a
+        // 100-word paragraph never triggers an O(N*M) full-table Damerau-Levenshtein scan!
+        if hits.len() < 10 && parsed.content_terms.len() <= 5 {
             let fuzzy_hits = fuzzy_title_search(
                 conn,
                 raw_query,
@@ -509,6 +656,49 @@ fn run_fts_query(
         hits.push(row?);
     }
     Ok(hits)
+}
+
+/// Fast filepath/folder-name matcher so challenges stored in `<Challenge Name>/writeup.md`
+/// surface immediately when searching by challenge title.
+fn search_by_filepath(
+    conn: &Connection,
+    path_like: &str,
+    category_filter: Option<&str>,
+    repo_filter: Option<&str>,
+    limit: i64,
+) -> Result<Vec<SearchHit>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, filepath, repo, category, title, substr(normalized, 1, 160), length(normalized)
+        FROM documents
+        WHERE lower(filepath) LIKE ?1
+          AND (?2 IS NULL OR lower(category) = lower(?2))
+          AND (?3 IS NULL OR lower(repo) = lower(?3))
+        ORDER BY length(normalized) DESC
+        LIMIT ?4
+        "#,
+    )?;
+    let rows = stmt.query_map(
+        params![path_like, category_filter, repo_filter, limit],
+        |row| {
+            let raw_snip: String = row.get(5)?;
+            Ok(SearchHit {
+                id: row.get(0)?,
+                filepath: row.get(1)?,
+                repo: row.get(2)?,
+                category: row.get(3)?,
+                title: row.get(4)?,
+                snippet: raw_snip.replace(['\r', '\n'], " "),
+                score: -20.0,
+                doc_len: row.get::<_, i64>(6).unwrap_or(0).max(0) as usize,
+            })
+        },
+    )?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
 }
 
 /// Fuzzy title & repo matcher using Damerau-Levenshtein edit distance (<= 2) + subsequence bonus.
@@ -705,5 +895,22 @@ mod tests {
         let scores = rrf_scores(&[(&a, 1.2), (&b, 1.0)]);
         assert!(scores[&10] > scores[&30]);
         assert!(scores[&20] > scores[&40]);
+    }
+
+    #[test]
+    fn distills_long_pasted_challenge_description_with_emails_and_acronyms() {
+        let paragraph = r#"Intergalactic Federation stated that it managed to prevent a large-scale phishing campaign that targeted all space personnel across the galaxy. The enemy's goal was to add as many spaceships to their space-botnet as possible so they can conduct distributed destruction of intergalactic services (DDOIS) using their fleet. Now Klaus asks your opinion about a mail it received from "sales@unlockyourmind.gal", claiming that it's possible to recover memory."#;
+        let parsed = parse_and_sanitize_query(paragraph);
+        let fts = parsed.fts_expr.expect("should produce distilled FTS query");
+        // Must split email & possessives cleanly (never glue into `salesunlockyourmindgal` or `enemys`)
+        assert!(!fts.contains("salesunlockyourmindgal"));
+        assert!(!fts.contains("enemys"));
+        assert!(fts.contains("unlockyourmind") || fts.contains("ddois"));
+        // Strict query stays tiny (<= 4 terms) for instant <10ms FTS5 lookup
+        assert!(fts.matches(" AND ").count() <= 3);
+
+        let web_q = distill_query_for_web(paragraph);
+        assert!(web_q.len() <= 120);
+        assert!(web_q.contains("sales@unlockyourmind.gal") || web_q.contains("DDOIS"));
     }
 }

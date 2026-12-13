@@ -167,8 +167,9 @@ pub fn normalize_markdown(raw: &str, fallback_title: &str) -> NormalizedDoc {
     }
 
     let cleaned_body = clean_markdown_directives(body);
-    let heading_title = extract_first_heading(&cleaned_body);
+    let heading_title = extract_first_heading(&cleaned_body).filter(|h| !is_generic_doc_title(h));
     let final_title = title
+        .filter(|t| !is_generic_doc_title(t))
         .or(heading_title)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| fallback_title.to_string());
@@ -631,16 +632,33 @@ fn extract_first_heading(md: &str) -> Option<String> {
     None
 }
 
+fn is_generic_doc_title(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "readme"
+            | "index"
+            | "description"
+            | "writeup"
+            | "write-up"
+            | "write up"
+            | "walkthrough"
+            | "solution"
+            | "notes"
+            | "note"
+            | "challenge"
+            | "overview"
+            | "summary"
+    )
+}
+
 fn title_from_path(path: &Path) -> String {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Untitled");
 
-    let base = if stem.eq_ignore_ascii_case("readme")
-        || stem.eq_ignore_ascii_case("index")
-        || stem.eq_ignore_ascii_case("description")
-    {
+    let base = if is_generic_doc_title(stem) {
         path.parent()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())

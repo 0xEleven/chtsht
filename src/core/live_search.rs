@@ -1,6 +1,6 @@
 use crate::config::AppPaths;
 use crate::core::models::LiveSearchResult;
-use crate::core::search::rrf_scores;
+use crate::core::search::{distill_query_for_web, rrf_scores};
 use crate::error::Result;
 use reqwest::Client;
 use scraper::{Html, Selector};
@@ -107,18 +107,23 @@ pub async fn live_web_search(
         return Ok(res);
     }
 
+    // Distill huge pasted paragraphs (e.g. challenge descriptions / logs) into concise
+    // high-signal fingerprint terms so external web APIs respond fast instead of choking.
+    let effective_query = distill_query_for_web(trimmed);
+    let q = effective_query.as_str();
+
     let oxdf_limit = (limit / 2).clamp(6, 12);
-    let tavily_query = enrich_security_web_query(trimmed);
+    let tavily_query = enrich_security_web_query(q);
     let (tavily_res, reddit_res, x_res, oxdf_res, wiki_res, google_res, ddg_res, gh_res) =
         tokio::join!(
             search_tavily(client, &tavily_query, limit.min(18)),
-            search_reddit(client, trimmed, None, limit.min(8)),
+            search_reddit(client, q, None, limit.min(8)),
             search_x(client, &tavily_query, limit.min(8)),
-            search_0xdf(client, trimmed, oxdf_limit),
-            search_wikipedia(client, trimmed, limit.min(8)),
-            search_google(client, trimmed, limit.min(8)),
-            search_duckduckgo_html(client, trimmed, limit.min(12)),
-            search_github_repos(client, trimmed, limit.min(12))
+            search_0xdf(client, q, oxdf_limit),
+            search_wikipedia(client, q, limit.min(8)),
+            search_google(client, q, limit.min(8)),
+            search_duckduckgo_html(client, q, limit.min(12)),
+            search_github_repos(client, q, limit.min(12))
         );
 
     let tavily_items = match tavily_res {
