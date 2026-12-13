@@ -590,9 +590,15 @@ fn live_source_badge(source: &str, theme: &crate::tui::theme::ThemePalette) -> (
     match source {
         "Tavily" => ("Tavily", theme.accent),
         "CTFtime" => ("CTFtime", theme.warning),
+        "HackMD" => ("HackMD", theme.success),
+        "GitBook" => ("GitBook", theme.inline_code_fg),
         "HackTricks" => ("HackTricks", theme.success),
         "ExploitNotes" => ("Exploit", theme.inline_code_fg),
         "Medium" => ("Medium", theme.secondary),
+        "Dev.to" => ("Dev.to", theme.accent),
+        "Substack" => ("Substack", theme.warning),
+        "DFIR" => ("DFIR", theme.danger),
+        "Blog" => ("Blog", theme.accent),
         "Writeup" => ("Writeup", theme.accent),
         "Reddit" => ("Reddit", theme.danger),
         "X" => ("X", theme.text),
@@ -600,6 +606,7 @@ fn live_source_badge(source: &str, theme: &crate::tui::theme::ThemePalette) -> (
         "Wikipedia" => ("Wiki", theme.inline_code_fg),
         "Google" => ("Google", theme.accent),
         "GitHub" => ("GitHub", theme.secondary),
+        "GitLab" => ("GitLab", theme.warning),
         "DuckDuckGo" => ("DDG", theme.warning),
         _ => ("Web", theme.warning),
     }

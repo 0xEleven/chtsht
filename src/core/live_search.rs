@@ -264,13 +264,22 @@ async fn search_writeups_focused(
     let writeup_domains = [
         "ctftime.org",
         "0xdf.gitlab.io",
-        "medium.com",
-        "infosecwriteups.com",
+        "github.com",
+        "gist.github.com",
+        "hackmd.io",
+        "gitbook.io",
+        "gitbook.site",
         "book.hacktricks.wiki",
         "exploit-notes.hdks.org",
-        "github.com",
+        "medium.com",
+        "infosecwriteups.com",
+        "dev.to",
+        "substack.com",
         "portswigger.net",
         "thedfirreport.com",
+        "posts.specterops.io",
+        "blog.trailofbits.com",
+        "synacktiv.com",
     ];
     let wu_q = format!("{query} writeup OR walkthrough");
     let gh_q = format!("{query} writeup OR ctf");
@@ -524,6 +533,18 @@ fn classify_live_source(url_str: &str, default_source: &str) -> String {
             if h == "ctftime.org" || h.ends_with(".ctftime.org") {
                 return "CTFtime".to_string();
             }
+            if h == "hackmd.io" || h.ends_with(".hackmd.io") {
+                return "HackMD".to_string();
+            }
+            if h.ends_with(".gitbook.io") || h.ends_with(".gitbook.site") {
+                return "GitBook".to_string();
+            }
+            if h == "github.com" || h == "www.github.com" || h == "gist.github.com" {
+                return "GitHub".to_string();
+            }
+            if h == "gitlab.com" || h == "www.gitlab.com" {
+                return "GitLab".to_string();
+            }
             if h == "hacktricks.wiki" || h.ends_with(".hacktricks.wiki") || h.contains("hacktricks") {
                 return "HackTricks".to_string();
             }
@@ -532,6 +553,23 @@ fn classify_live_source(url_str: &str, default_source: &str) -> String {
             }
             if h == "medium.com" || h.ends_with(".medium.com") || h == "infosecwriteups.com" {
                 return "Medium".to_string();
+            }
+            if h == "dev.to" || h == "www.dev.to" {
+                return "Dev.to".to_string();
+            }
+            if h.ends_with(".substack.com") {
+                return "Substack".to_string();
+            }
+            if h == "thedfirreport.com" || h.ends_with(".thedfirreport.com") {
+                return "DFIR".to_string();
+            }
+            if h.contains("specterops.io")
+                || h.contains("trailofbits.com")
+                || h.contains("synacktiv.com")
+                || h.contains("portswigger.net")
+                || h.contains("googleprojectzero.blogspot.com")
+            {
+                return "Blog".to_string();
             }
         }
     }
@@ -898,15 +936,22 @@ fn domain_authority_boost(url: &str) -> f64 {
         || lower.contains("gtfobins")
         || lower.contains("lolbas-project")
         || lower.contains("ired.team")
+        || lower.contains("thedfirreport.com")
+        || lower.contains("specterops.io")
     {
         1.25
     } else if lower.contains("en.wikipedia.org")
         || lower.contains("github.com")
+        || lower.contains("hackmd.io")
+        || lower.contains("gitbook.io")
+        || lower.contains("ctftime.org")
         || lower.contains("nvd.nist.gov")
         || lower.contains("attack.mitre.org")
         || lower.contains("synacktiv.com")
         || lower.contains("trailofbits.com")
         || lower.contains("projectdiscovery.io")
+        || lower.contains("googleprojectzero.blogspot.com")
+        || lower.contains("dev.to")
     {
         1.15
     } else {
@@ -1419,6 +1464,8 @@ async fn search_github_repos(
             let stars = item.stargazers_count.unwrap_or(0);
             let desc = item
                 .description
+                .map(|d| truncate_chars(&collapse_ws(&d), 220))
+                .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| "GitHub repository".to_string());
             LiveSearchResult {
                 title: format!("{} (★ {})", item.full_name, stars),

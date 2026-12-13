@@ -267,6 +267,7 @@ pub struct AppState {
     pub reader_scroll: u16,
     pub reader_fullscreen: bool,
     pub pending_anchor: Option<(String, String)>,
+    pub doc_history: Vec<(Document, u16)>,
 
     pub in_doc_find_active: bool,
     pub in_doc_find_query: String,
@@ -421,6 +422,7 @@ pub async fn run_tui(
         reader_scroll: 0,
         reader_fullscreen: false,
         pending_anchor: None,
+        doc_history: Vec::new(),
         in_doc_find_active: false,
         in_doc_find_query: String::new(),
         find_matches: Vec::new(),
@@ -722,7 +724,13 @@ impl AppState {
                         *loading = false;
                         *error = Some(err.clone());
                     }
-                    self.status_message = format!("Fetch failed: {err}");
+                    if err.contains("403") {
+                        self.status_message =
+                            "Site blocked automated fetch (403) — press o or right-click to open in browser"
+                                .to_string();
+                    } else {
+                        self.status_message = format!("Fetch failed: {err}");
+                    }
                 }
             },
             AppMessage::PageSaved(res) => match res {
@@ -1062,16 +1070,51 @@ impl AppState {
         };
     }
 
+    fn push_doc_history(&mut self) {
+        if let Some(cur) = self.active_doc.clone() {
+            let duplicate = self
+                .doc_history
+                .last()
+                .is_some_and(|(prev, _)| prev.filepath == cur.filepath && prev.title == cur.title);
+            if !duplicate {
+                self.doc_history.push((cur, self.reader_scroll));
+                if self.doc_history.len() > 32 {
+                    self.doc_history.remove(0);
+                }
+            }
+        }
+    }
+
+    fn navigate_back(&mut self) {
+        if let Some((prev_doc, prev_scroll)) = self.doc_history.pop() {
+            let title = prev_doc.title.clone();
+            self.reduce(AppMessage::DocumentLoaded(prev_doc));
+            self.reader_scroll = prev_scroll;
+            self.status_message = format!("Back to: {title}");
+        } else {
+            self.status_message = "No previous document in history".to_string();
+        }
+    }
+
     fn activate_reader_link(&mut self, link: RenderedLink) {
         match link.kind {
-            LinkKind::External => match open_url_in_browser(&link.url) {
-                Ok(()) => {
-                    self.status_message = format!("Opened: {}", link.url);
+            LinkKind::External => {
+                let ctx = self.active_image_context();
+                if should_fetch_link_in_app(&link.url, ctx.page_source_url.as_deref()) {
+                    self.push_doc_history();
+                    self.status_message = format!("Fetching & indexing {}...", link.url);
+                    self.spawn_fetch_url(link.url, true);
+                } else {
+                    match open_url_in_browser(&link.url) {
+                        Ok(()) => {
+                            self.status_message = format!("Opened in browser: {}", link.url);
+                        }
+                        Err(err) => {
+                            self.status_message = format!("Open error: {err}");
+                        }
+                    }
                 }
-                Err(err) => {
-                    self.status_message = format!("Open error: {err}");
-                }
-            },
+            }
             LinkKind::Anchor => {
                 if let Some(h) =
                     find_heading_for_anchor(&self.rendered_headings, &link.url, &link.label)
@@ -1094,6 +1137,7 @@ impl AppState {
                     if let Ok(base) = url::Url::parse(base_str) {
                         if let Ok(joined) = base.join(&link.url) {
                             let target_url = joined.to_string();
+                            self.push_doc_history();
                             self.status_message = format!("Fetching & indexing {target_url}...");
                             self.spawn_fetch_url(target_url, true);
                             return;
@@ -1115,6 +1159,7 @@ impl AppState {
                     .and_then(|conn| find_document_by_path(&conn, &repo, &exact_cands, &suffix_cands))
                 {
                     Ok(Some(target_doc)) => {
+                        self.push_doc_history();
                         self.pending_anchor = anchor_opt.map(|a| (a, link_label));
                         let title = target_doc.title.clone();
                         self.reduce(AppMessage::DocumentLoaded(target_doc));
@@ -1547,6 +1592,7 @@ impl AppState {
                 let clicked_idx = regions.web_live_offset + (inner_y / 2);
                 if let Some(live) = self.live_results.get(clicked_idx).cloned() {
                     self.selected_live = clicked_idx;
+                    self.push_doc_history();
                     self.status_message = format!("Fetching & indexing [{}] {}...", live.source, live.title);
                     self.spawn_fetch_url(live.url, true);
                 }
@@ -2255,6 +2301,7 @@ impl AppState {
             }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
                 if let Some(live) = self.live_results.get(self.selected_live).cloned() {
+                    self.push_doc_history();
                     self.status_message =
                         format!("Fetching & indexing [{}] {}...", live.source, live.title);
                     self.spawn_fetch_url(live.url, true);
@@ -2307,6 +2354,9 @@ impl AppState {
             }
             KeyCode::Char('N') => {
                 self.jump_to_find_match(-1);
+            }
+            KeyCode::Backspace | KeyCode::Char('[') => {
+                self.navigate_back();
             }
             KeyCode::Left | KeyCode::Char('h') => {
                 self.focus = FocusPane::Results;
@@ -3306,6 +3356,90 @@ fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
         && x < rect.x.saturating_add(rect.width)
         && y >= rect.y
         && y < rect.y.saturating_add(rect.height)
+}
+
+/// Decide whether clicking an external link in the Reader should fetch & render it inside `chtsht`
+/// (e.g. GitHub repos/folders/files, HackMD, GitBook, CTFtime, security blogs, or same-host links)
+/// rather than launching an external browser.
+fn should_fetch_link_in_app(raw_url: &str, current_source_url: Option<&str>) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let path_lower = parsed.path().to_ascii_lowercase();
+    for binary_ext in [
+        ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".pdf", ".pcap", ".pcapng",
+        ".exe", ".msi", ".dmg", ".apk", ".ipa", ".iso", ".mp4", ".webm", ".mov", ".mp3", ".wav",
+    ] {
+        if path_lower.ends_with(binary_ext) {
+            return false;
+        }
+    }
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    if matches!(
+        host.as_str(),
+        "youtube.com"
+            | "www.youtube.com"
+            | "youtu.be"
+            | "vimeo.com"
+            | "discord.gg"
+            | "discord.com"
+            | "t.me"
+    ) {
+        return false;
+    }
+    if let Some(cur) = current_source_url.and_then(|s| url::Url::parse(s).ok()) {
+        if cur
+            .host_str()
+            .is_some_and(|ch| ch.eq_ignore_ascii_case(&host))
+        {
+            return true;
+        }
+    }
+    let known_hosts = [
+        "github.com",
+        "raw.githubusercontent.com",
+        "gist.github.com",
+        "gitlab.com",
+        "hackmd.io",
+        "gitbook.io",
+        "gitbook.site",
+        "ctftime.org",
+        "0xdf.gitlab.io",
+        "hacktricks.wiki",
+        "hacktricks.xyz",
+        "dev.to",
+        "substack.com",
+        "medium.com",
+        "infosecwriteups.com",
+        "thedfirreport.com",
+        "specterops.io",
+        "portswigger.net",
+        "en.wikipedia.org",
+        "reddit.com",
+        "x.com",
+        "twitter.com",
+        "pastebin.com",
+        "rentry.co",
+        "rentry.org",
+        "trailofbits.com",
+        "synacktiv.com",
+        "googleprojectzero.blogspot.com",
+        "owasp.org",
+        "thehacker.recipes",
+        "ired.team",
+    ];
+    known_hosts
+        .iter()
+        .any(|kh| host == *kh || host.ends_with(&format!(".{kh}")))
+        || host.starts_with("codimd.")
+        || host.starts_with("hedgedoc.")
+        || host.contains("github.io")
+        || host.contains("gitlab.io")
 }
 
 /// Safely open an external `http://` or `https://` reference in the system browser.
