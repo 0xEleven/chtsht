@@ -80,6 +80,15 @@ pub async fn live_web_search(
         return Ok(res);
     }
 
+    if let Some(rest) = strip_writeup_prefix(trimmed) {
+        if rest.is_empty() {
+            return Ok(Vec::new());
+        }
+        let res = search_writeups_focused(client, rest, limit).await?;
+        cache_live_results(cache_key, &res).await;
+        return Ok(res);
+    }
+
     if let Some(rest) = strip_tavily_prefix(trimmed) {
         if rest.is_empty() {
             return Ok(Vec::new());
@@ -114,7 +123,8 @@ pub async fn live_web_search(
 
     let oxdf_limit = (limit / 2).clamp(6, 12);
     let tavily_query = enrich_security_web_query(q);
-    let (tavily_res, reddit_res, x_res, oxdf_res, wiki_res, google_res, ddg_res, gh_res) =
+    let gh_writeup_query = format!("{q} writeup OR ctf");
+    let (tavily_res, reddit_res, x_res, oxdf_res, wiki_res, google_res, ddg_res, gh_res, gh_wu_res) =
         tokio::join!(
             search_tavily(client, &tavily_query, limit.min(18)),
             search_reddit(client, q, None, limit.min(8)),
@@ -123,7 +133,8 @@ pub async fn live_web_search(
             search_wikipedia(client, q, limit.min(8)),
             search_google(client, q, limit.min(8)),
             search_duckduckgo_html(client, q, limit.min(12)),
-            search_github_repos(client, q, limit.min(12))
+            search_github_repos(client, q, limit.min(8)),
+            search_github_repos(client, &gh_writeup_query, limit.min(8))
         );
 
     let tavily_items = match tavily_res {
@@ -175,13 +186,16 @@ pub async fn live_web_search(
             Vec::new()
         }
     };
-    let gh_items = match gh_res {
+    let mut gh_items = match gh_res {
         Ok(items) => items,
         Err(err) => {
             debug!(error = %err, "GitHub live search failed");
             Vec::new()
         }
     };
+    if let Ok(wu_items) = gh_wu_res {
+        gh_items.extend(wu_items);
+    }
 
     let combined = fuse_live_results_rrf(
         tavily_items,
@@ -225,6 +239,68 @@ fn strip_x_prefix(query: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+fn strip_writeup_prefix(query: &str) -> Option<&str> {
+    let lower = query.to_ascii_lowercase();
+    if lower.starts_with("writeup ") || lower.starts_with("writeup:") {
+        Some(query[8..].trim())
+    } else if lower.starts_with("writeups ") || lower.starts_with("writeups:") {
+        Some(query[9..].trim())
+    } else if lower.starts_with("ctftime ") || lower.starts_with("ctftime:") {
+        Some(query[8..].trim())
+    } else {
+        None
+    }
+}
+
+/// Focused writeup hunter across CTFtime, 0xdf, Medium InfoSec Write-ups, HackTricks, Exploit-Notes,
+/// PortSwigger, and GitHub CTF writeup repositories.
+async fn search_writeups_focused(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<LiveSearchResult>> {
+    let writeup_domains = [
+        "ctftime.org",
+        "0xdf.gitlab.io",
+        "medium.com",
+        "infosecwriteups.com",
+        "book.hacktricks.wiki",
+        "exploit-notes.hdks.org",
+        "github.com",
+        "portswigger.net",
+        "thedfirreport.com",
+    ];
+    let wu_q = format!("{query} writeup OR walkthrough");
+    let gh_q = format!("{query} writeup OR ctf");
+    let (tavily_res, oxdf_res, gh_res) = tokio::join!(
+        search_tavily_domains(
+            client,
+            &wu_q,
+            &writeup_domains,
+            "Writeup",
+            limit.min(20),
+        ),
+        search_0xdf(client, query, limit.min(8)),
+        search_github_repos(client, &gh_q, limit.min(10))
+    );
+
+    let tavily_items = tavily_res.unwrap_or_default();
+    let oxdf_items = oxdf_res.unwrap_or_default();
+    let gh_items = gh_res.unwrap_or_default();
+
+    Ok(fuse_live_results_rrf(
+        tavily_items,
+        Vec::new(),
+        Vec::new(),
+        oxdf_items,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        gh_items,
+        limit,
+    ))
 }
 
 fn strip_tavily_prefix(query: &str) -> Option<&str> {
@@ -430,7 +506,7 @@ fn resolve_tavily_key() -> Option<String> {
         .map(|(key, _)| key)
 }
 
-/// Tag results from `reddit.com` as `Reddit` and `x.com`/`twitter.com` as `X`.
+/// Tag results by authoritative domain (`Reddit`, `X`, `CTFtime`, `Medium`, `HackTricks`, `ExploitNotes`).
 fn classify_live_source(url_str: &str, default_source: &str) -> String {
     if let Ok(parsed) = Url::parse(url_str) {
         if let Some(host) = parsed.host_str() {
@@ -444,6 +520,18 @@ fn classify_live_source(url_str: &str, default_source: &str) -> String {
                 || h.ends_with(".twitter.com")
             {
                 return "X".to_string();
+            }
+            if h == "ctftime.org" || h.ends_with(".ctftime.org") {
+                return "CTFtime".to_string();
+            }
+            if h == "hacktricks.wiki" || h.ends_with(".hacktricks.wiki") || h.contains("hacktricks") {
+                return "HackTricks".to_string();
+            }
+            if h.contains("exploit-notes") || h.contains("exploitnotes") {
+                return "ExploitNotes".to_string();
+            }
+            if h == "medium.com" || h.ends_with(".medium.com") || h == "infosecwriteups.com" {
+                return "Medium".to_string();
             }
         }
     }
@@ -1404,13 +1492,14 @@ mod tests {
 
     #[test]
     fn parses_tavily_search_json() {
-        let json = r#"{"query":"kerberoasting","results":[{"title":"Kerberoasting - HackTricks","url":"https://book.hacktricks.wiki/en/windows-hardening/active-directory-methodology/kerberoast.html","content":"Kerberoasting abuses TGS tickets encrypted with service account NTLM hashes.","score":0.95},{"title":"ADCS Thread","url":"https://x.com/researcher/status/12345","content":"New ESC15 technique details.","score":0.88}]}"#;
+        let json = r#"{"query":"kerberoasting","results":[{"title":"Kerberoasting - HackTricks","url":"https://book.hacktricks.wiki/en/windows-hardening/active-directory-methodology/kerberoast.html","content":"Kerberoasting abuses TGS tickets encrypted with service account NTLM hashes.","score":0.95},{"title":"ADCS Thread","url":"https://x.com/researcher/status/12345","content":"New ESC15 technique details.","score":0.88},{"title":"Kerberos Guide","url":"https://example.org/kerberos","content":"General web reference.","score":0.80}]}"#;
         let hits = parse_tavily_json(json, "Tavily", 5);
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].source, "Tavily");
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].source, "HackTricks");
         assert_eq!(hits[0].title, "Kerberoasting - HackTricks");
         assert!(hits[0].snippet.contains("TGS tickets"));
         assert_eq!(hits[1].source, "X");
+        assert_eq!(hits[2].source, "Tavily");
     }
 
     #[test]

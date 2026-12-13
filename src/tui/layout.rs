@@ -589,6 +589,11 @@ fn render_results(
 fn live_source_badge(source: &str, theme: &crate::tui::theme::ThemePalette) -> (&'static str, ratatui::style::Color) {
     match source {
         "Tavily" => ("Tavily", theme.accent),
+        "CTFtime" => ("CTFtime", theme.warning),
+        "HackTricks" => ("HackTricks", theme.success),
+        "ExploitNotes" => ("Exploit", theme.inline_code_fg),
+        "Medium" => ("Medium", theme.secondary),
+        "Writeup" => ("Writeup", theme.accent),
         "Reddit" => ("Reddit", theme.danger),
         "X" => ("X", theme.text),
         "0xdf" => ("0xdf", theme.success),
@@ -861,7 +866,6 @@ fn render_status_bar(
     // Calm, minimalist 7-item footer (all other shortcuts live in `?` Help)
     let buttons: Vec<(&str, String, StatusAction)> = vec![
         ("/", " Search  ".to_string(), StatusAction::Search),
-        ("G", " Guided  ".to_string(), StatusAction::Guided),
         ("f", " Focus  ".to_string(), StatusAction::Fullscreen),
         ("y", " Copy  ".to_string(), StatusAction::Code),
         ("t", " Outline  ".to_string(), StatusAction::Outline),

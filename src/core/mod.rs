@@ -2,7 +2,6 @@ pub mod clipboard;
 pub mod crawler;
 pub mod extractor;
 pub mod fetcher;
-pub mod guided;
 pub mod indexer;
 pub mod live_search;
 pub mod models;

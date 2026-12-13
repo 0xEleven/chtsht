@@ -1,5 +1,4 @@
 use crate::core::extractor::inject_variables;
-use crate::core::guided::GuidedSession;
 use crate::core::models::{CodeBlock, FetchedPage, LiveSearchResult, SearchHit};
 use crate::tui::images::ImageManager;
 use crate::tui::renderer::{RenderedHeading, RenderedImage, RenderedLink};
@@ -27,14 +26,13 @@ pub enum ContextAction {
     PasteSearch,
     CopyText { label: String, text: String },
     ClearSearch,
-    OpenGuided,
     OpenUrl(String),
     FetchUrlInApp(String),
     OpenImage(usize),
     ToggleBookmark,
     FindInDoc,
     OpenLocalDoc(i64),
-    OpenWebLive { title: String, url: String, guided: bool },
+    OpenWebLive { title: String, url: String },
 }
 
 /// Single entry inside the mouse right-click context menu.
@@ -92,9 +90,6 @@ pub enum ActiveModal {
     ImageViewer {
         images: Vec<RenderedImage>,
         selected: usize,
-    },
-    GuidedMode {
-        session: Box<GuidedSession>,
     },
     ContextMenu {
         x: u16,
@@ -184,9 +179,6 @@ pub fn render_modal(
         ActiveModal::ImageViewer { images, selected } => {
             render_image_viewer_modal(frame, images, *selected, theme, image_manager);
             None
-        }
-        ActiveModal::GuidedMode { session } => {
-            Some(render_guided_mode_modal(frame, session, theme))
         }
         ActiveModal::ContextMenu {
             x,
@@ -945,7 +937,6 @@ fn render_help_modal(frame: &mut Frame, theme: &ThemePalette) {
         Line::default(),
         section("Commands, Images, Links & Bookmarks"),
         row("Click code / y", "Copy command with vars.toml & {{arg|default}} filled"),
-        row("G (Guided)", "Launch HTB-style Guided Mode (Q&A checkpoints, zero spoilers)"),
         row("Click img / i", "Open full-resolution Image Lightbox (`I` toggles inline images)"),
         row("Click link / o", "Jump TOC (`↓`), open linked guide (`→`), or web ref (`↗`)"),
         row("b / B", "Toggle bookmark on active guide / open Bookmarks"),
@@ -1070,291 +1061,6 @@ fn render_image_viewer_modal(
         Paragraph::new(Line::from(help_spans)).style(theme.muted_style()),
         chunks[2],
     );
-}
-
-fn render_guided_mode_modal(
-    frame: &mut Frame,
-    session: &GuidedSession,
-    theme: &ThemePalette,
-) -> (Rect, usize) {
-    let area = centered_rect(92, 88, frame.area());
-    frame.render_widget(Clear, area);
-
-    let total = session.steps.len().max(1);
-    let solved = session.solved_count();
-    let bar_len = 10usize;
-    let filled = (solved * bar_len) / total;
-    let progress_bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_len - filled));
-
-    let title = format!(
-        " 🎓 Guided Mode · {} · [{progress_bar}] {solved}/{total} · Score: {}/{} ",
-        session.title.chars().take(36).collect::<String>(),
-        session.score(),
-        session.max_score()
-    );
-
-    let outer = Block::default()
-        .title(Span::styled(title, theme.title_style(true)))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme.border_style(true))
-        .style(Style::default().bg(theme.modal_bg));
-    let inner = outer.inner(area);
-    frame.render_widget(outer, area);
-
-    let root = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(1)])
-        .split(inner);
-
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(32), Constraint::Percentage(68)])
-        .split(root[0]);
-
-    // Left column: Checkpoint progression list
-    let items: Vec<ListItem> = session
-        .steps
-        .iter()
-        .enumerate()
-        .map(|(idx, step)| {
-            let (icon, color) = if session.solved.contains(&idx) {
-                if session.revealed.contains(&idx) {
-                    ("○ ", theme.warning)
-                } else {
-                    ("✓ ", theme.success)
-                }
-            } else if idx == session.current {
-                ("▸ ", theme.accent)
-            } else {
-                ("· ", theme.muted)
-            };
-            ListItem::new(Line::from(vec![
-                Span::styled(icon, Style::default().fg(color).add_modifier(Modifier::BOLD)),
-                Span::styled(
-                    format!("{}. {}", idx + 1, step.phase),
-                    Style::default().fg(if idx == session.current {
-                        theme.text
-                    } else if session.solved.contains(&idx) {
-                        theme.success
-                    } else {
-                        theme.muted
-                    }),
-                ),
-            ]))
-        })
-        .collect();
-
-    let mut list_state = ListState::default();
-    list_state.select(Some(
-        session
-            .current
-            .min(session.steps.len().saturating_sub(1)),
-    ));
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .title(Span::styled(" Checkpoints ", theme.title_style(false)))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(theme.border_style(false)),
-        )
-        .highlight_style(theme.selected_row());
-    frame.render_stateful_widget(list, cols[0], &mut list_state);
-    let list_offset = list_state.offset();
-
-    // Right column: Active checkpoint prompt, hints, answer box & unlocked takeaway
-    let right_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(6), Constraint::Length(3)])
-        .split(cols[1]);
-
-    if let Some(step) = session.steps.get(session.current) {
-        let is_done = session.solved.contains(&session.current);
-        let is_revealed = session.revealed.contains(&session.current);
-        let hint_tier = session.hints_used.get(&session.current).copied().unwrap_or(0);
-
-        let mut lines: Vec<Line<'static>> = vec![
-            Line::from(vec![
-                Span::styled(
-                    format!(" {} ", step.phase),
-                    Style::default()
-                        .fg(theme.modal_bg)
-                        .bg(theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("  "),
-                Span::styled(
-                    format!("+{} pts", step.points),
-                    Style::default().fg(theme.warning),
-                ),
-                Span::styled(
-                    format!("  ·  source: {}", session.source_repo),
-                    theme.muted_style(),
-                ),
-            ]),
-            Line::default(),
-            Line::from(Span::styled(
-                step.prompt.clone(),
-                Style::default()
-                    .fg(theme.text)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::default(),
-        ];
-
-        // Progressive hints (unlocked 1 -> 2 -> 3 via Ctrl+H)
-        for tier in 1..=hint_tier {
-            let label = match tier {
-                1 => "Hint 1 (Methodology): ",
-                2 => "Hint 2 (Format): ",
-                _ => "Hint 3 (Redacted clue): ",
-            };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    label,
-                    Style::default()
-                        .fg(theme.warning)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    step.hints[(tier - 1) as usize].clone(),
-                    Style::default().fg(theme.text),
-                ),
-            ]));
-        }
-        if hint_tier > 0 {
-            lines.push(Line::default());
-        }
-
-        // Immediate verification feedback
-        if let Some((ok, msg)) = &session.feedback {
-            lines.push(Line::from(Span::styled(
-                msg.clone(),
-                Style::default()
-                    .fg(if *ok { theme.success } else { theme.danger })
-                    .add_modifier(Modifier::BOLD),
-            )));
-            lines.push(Line::default());
-        }
-
-        // Unlocked answer + methodology takeaway + command (ONLY after solving or revealing!)
-        if is_done {
-            let status_hdr = if is_revealed {
-                "○ Revealed Answer: "
-            } else {
-                "✓ Verified Answer: "
-            };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    status_hdr,
-                    Style::default()
-                        .fg(if is_revealed {
-                            theme.warning
-                        } else {
-                            theme.success
-                        })
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    step.canonical_answer.clone(),
-                    Style::default()
-                        .fg(theme.text)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-            lines.push(Line::default());
-            lines.push(Line::from(Span::styled(
-                "Why this matters:",
-                Style::default()
-                    .fg(theme.secondary)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            lines.push(Line::from(Span::styled(
-                step.explanation.clone(),
-                Style::default().fg(theme.text),
-            )));
-
-            if let Some(cmd) = &step.reference_cmd {
-                lines.push(Line::default());
-                lines.push(Line::from(Span::styled(
-                    "Reference command (press Ctrl+Y to copy with vars.toml):",
-                    Style::default().fg(theme.muted),
-                )));
-                for cmd_line in cmd.lines().take(4) {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {cmd_line}"),
-                        Style::default().fg(theme.inline_code_fg).bg(theme.code_bg),
-                    )));
-                }
-            }
-        } else {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "Answer format: {}   (solve on your target, then enter your finding below)",
-                    step.answer_mask
-                ),
-                theme.muted_style(),
-            )));
-        }
-
-        let prompt_panel = Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .title(Span::styled(
-                        format!(" Step {} of {} ", session.current + 1, total),
-                        theme.title_style(true),
-                    ))
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(theme.border_style(true)),
-            )
-            .wrap(Wrap { trim: false });
-        frame.render_widget(prompt_panel, right_chunks[0]);
-
-        // Answer input box
-        let input_title = if is_done {
-            " Solved — press Tab/↓ for next step "
-        } else {
-            " Your Answer (Enter to verify) "
-        };
-        let input_line = Line::from(vec![
-            Span::styled(" > ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(session.input.clone(), Style::default().fg(theme.text)),
-            if !is_done {
-                Span::styled("█", Style::default().fg(theme.accent))
-            } else {
-                Span::raw("")
-            },
-        ]);
-        let input_box = Paragraph::new(input_line).block(
-            Block::default()
-                .title(Span::styled(input_title, theme.title_style(!is_done)))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(theme.border_style(!is_done)),
-        );
-        frame.render_widget(input_box, right_chunks[1]);
-    }
-
-    let help = Paragraph::new(Line::from(vec![
-        Span::styled("Enter", theme.key_badge()),
-        Span::raw(" verify  "),
-        Span::styled("Ctrl+H", theme.key_badge()),
-        Span::raw(" hint (1-3)  "),
-        Span::styled("Ctrl+R", theme.key_badge()),
-        Span::raw(" reveal  "),
-        Span::styled("↑/↓/Tab", theme.key_badge()),
-        Span::raw(" step  "),
-        Span::styled("Ctrl+Y", theme.key_badge()),
-        Span::raw(" copy cmd  "),
-        Span::styled("Esc", theme.key_badge()),
-        Span::raw(" close (auto-saved)"),
-    ]))
-    .style(theme.muted_style());
-    frame.render_widget(help, root[1]);
-
-    (cols[0], list_offset)
 }
 
 fn render_context_menu(

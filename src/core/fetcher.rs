@@ -38,6 +38,12 @@ pub async fn fetch_url(client: &Client, raw_url: &str) -> Result<FetchedPage> {
         )));
     }
 
+    // Unwrap Google News RSS redirect wrappers (`news.google.com/rss/articles/...`) to the real URL
+    let parsed = resolve_google_news_redirect(client, &parsed).await;
+
+    // Auto-rewrite GitHub `/blob/*.md` URLs to `raw.githubusercontent.com` so writeups load as pure Markdown!
+    let parsed = rewrite_github_markdown_blob(&parsed);
+
     // Specialized clean Markdown fetchers for JS-heavy social threads (Reddit & X/Twitter)
     if let Some(page) = try_fetch_reddit_thread(client, &parsed).await {
         return Ok(page);
@@ -192,6 +198,80 @@ pub fn save_fetched_page(
     )?;
 
     Ok(dest)
+}
+
+/// Rewrite `https://github.com/<owner>/<repo>/blob/<ref>/<file>.md` to `raw.githubusercontent.com`
+/// so GitHub CTF writeups fetch as clean native Markdown instead of GitHub's HTML shell.
+fn rewrite_github_markdown_blob(url: &Url) -> Url {
+    if let Some(host) = url.host_str() {
+        if host.eq_ignore_ascii_case("github.com") {
+            let segs: Vec<&str> = url
+                .path_segments()
+                .map(|s| s.filter(|p| !p.is_empty()).collect())
+                .unwrap_or_default();
+            if segs.len() >= 5 && segs[2] == "blob" {
+                let last = segs.last().copied().unwrap_or("").to_ascii_lowercase();
+                if last.ends_with(".md") || last.ends_with(".markdown") || last.ends_with(".txt") {
+                    let raw_str = format!(
+                        "https://raw.githubusercontent.com/{}/{}/{}",
+                        segs[0],
+                        segs[1],
+                        segs[3..].join("/")
+                    );
+                    if let Ok(rewritten) = Url::parse(&raw_str) {
+                        return rewritten;
+                    }
+                }
+            }
+        }
+    }
+    url.clone()
+}
+
+/// Best-effort unwrapper for `news.google.com/rss/articles/...` redirect URLs so clicking
+/// `[Reddit]` or `[Google]` results fetches the real upstream thread/article.
+async fn resolve_google_news_redirect(client: &Client, url: &Url) -> Url {
+    let Some(host) = url.host_str() else {
+        return url.clone();
+    };
+    if !host.eq_ignore_ascii_case("news.google.com") {
+        return url.clone();
+    }
+
+    // 1. Fast zero-network check: decode embedded plaintext URL from base64 `CBMi...` path segment
+    if let Some(token) = url.path_segments().and_then(|mut s| s.next_back()) {
+        use base64::Engine;
+        let b64 = token.replace('-', "+").replace('_', "/");
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD_NO_PAD.decode(b64.trim_end_matches('=')) {
+            let lossy = String::from_utf8_lossy(&decoded);
+            if let Some(start) = lossy.find("https://").or_else(|| lossy.find("http://")) {
+                let candidate: String = lossy[start..]
+                    .chars()
+                    .take_while(|c| !c.is_control() && !c.is_whitespace() && *c != '"' && *c != '<')
+                    .collect();
+                if let Ok(target) = Url::parse(&candidate) {
+                    if target.host_str().is_some_and(|h| !h.contains("google.com")) {
+                        return target;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Follow HTTP redirect / inspect HTML `href` fallback
+    if let Ok(resp) = client
+        .get(url.clone())
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        let final_url = resp.url().clone();
+        if final_url.host_str().is_some_and(|h| !h.contains("google.com")) {
+            return final_url;
+        }
+    }
+
+    url.clone()
 }
 
 fn sanitize_yaml_scalar(raw: &str) -> String {

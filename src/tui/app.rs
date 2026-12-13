@@ -3,7 +3,6 @@ use crate::core::clipboard::{copy_to_clipboard, read_from_clipboard};
 use crate::core::crawler::crawl_feeds;
 use crate::core::extractor::{extract_code_blocks, inject_variables};
 use crate::core::fetcher::{build_http_client, fetch_url, save_fetched_page};
-use crate::core::guided::{apply_saved_progress, generate_guided_session, save_guided_progress};
 use crate::core::indexer::{
     count_documents, find_document_by_path, get_document_by_id, list_bookmarks, list_categories,
     open_db, reindex_all, toggle_bookmark,
@@ -110,7 +109,6 @@ pub enum ResultEntry {
 pub enum StatusAction {
     Search,
     Live,
-    Guided,
     Fullscreen,
     Code,
     Outline,
@@ -269,7 +267,6 @@ pub struct AppState {
     pub reader_scroll: u16,
     pub reader_fullscreen: bool,
     pub pending_anchor: Option<(String, String)>,
-    pub open_guided_on_fetch: bool,
 
     pub in_doc_find_active: bool,
     pub in_doc_find_query: String,
@@ -424,7 +421,6 @@ pub async fn run_tui(
         reader_scroll: 0,
         reader_fullscreen: false,
         pending_anchor: None,
-        open_guided_on_fetch: false,
         in_doc_find_active: false,
         in_doc_find_query: String::new(),
         find_matches: Vec::new(),
@@ -631,35 +627,22 @@ impl AppState {
                 }
             }
             AppMessage::DocumentLoaded(doc) => {
-                let open_guided = self.open_guided_on_fetch;
-                self.open_guided_on_fetch = false;
                 self.doc_generation.fetch_add(1, Ordering::Relaxed);
                 self.active_doc_bookmarked = self.bookmarked_ids.contains(&doc.id);
                 self.in_doc_find_active = false;
                 self.in_doc_find_query.clear();
                 self.find_matches.clear();
                 self.find_match_idx = 0;
-                if open_guided {
-                    let mut session = generate_guided_session(&doc);
-                    apply_saved_progress(&self.paths.guided_progress_file, &mut session);
-                    self.active_doc = Some(doc);
-                    self.modal = ActiveModal::GuidedMode {
-                        session: Box::new(session),
-                    };
-                    self.status_message =
-                        "Guided Mode ready — full writeup hidden (zero spoilers)!".to_string();
-                } else {
-                    let normalized = doc.normalized.clone();
-                    self.active_doc = Some(doc);
-                    self.reader_scroll = 0;
-                    self.apply_rendered_markdown(&normalized);
-                    if let Some((anchor, label)) = self.pending_anchor.take() {
-                        if let Some(h) =
-                            find_heading_for_anchor(&self.rendered_headings, &anchor, &label)
-                        {
-                            self.reader_scroll = h.line.min(u16::MAX as usize) as u16;
-                            self.status_message = format!("Jumped to: {}", h.text);
-                        }
+                let normalized = doc.normalized.clone();
+                self.active_doc = Some(doc);
+                self.reader_scroll = 0;
+                self.apply_rendered_markdown(&normalized);
+                if let Some((anchor, label)) = self.pending_anchor.take() {
+                    if let Some(h) =
+                        find_heading_for_anchor(&self.rendered_headings, &anchor, &label)
+                    {
+                        self.reader_scroll = h.line.min(u16::MAX as usize) as u16;
+                        self.status_message = format!("Jumped to: {}", h.text);
                     }
                 }
             }
@@ -735,7 +718,6 @@ impl AppState {
                     }
                 }
                 Err(err) => {
-                    self.open_guided_on_fetch = false;
                     if let ActiveModal::UrlFetch { loading, error, .. } = &mut self.modal {
                         *loading = false;
                         *error = Some(err.clone());
@@ -745,11 +727,7 @@ impl AppState {
             },
             AppMessage::PageSaved(res) => match res {
                 Ok((title, doc_id)) => {
-                    self.status_message = if self.open_guided_on_fetch {
-                        format!("Launching Guided Mode for {title}...")
-                    } else {
-                        format!("Fetched & indexed: {title}")
-                    };
+                    self.status_message = format!("Fetched & indexed: {title}");
                     self.modal = ActiveModal::None;
                     self.screen = ScreenMode::Workspace;
                     self.focus = FocusPane::Reader;
@@ -757,7 +735,6 @@ impl AppState {
                     self.spawn_load_document(doc_id);
                 }
                 Err(err) => {
-                    self.open_guided_on_fetch = false;
                     self.status_message = format!("Save error: {err}");
                 }
             },
@@ -1200,53 +1177,6 @@ impl AppState {
         self.modal = ActiveModal::Bookmarks { items, selected: 0 };
     }
 
-    /// Launch HTB-style Guided Mode (zero spoilers):
-    /// - If focused on `WebLive`, fetches the selected writeup straight into Guided Mode without showing it.
-    /// - If the active doc is a short `ctfsearch` pointer stub and online, fetches its upstream writeup straight into Guided Mode.
-    /// - Otherwise builds progressive Q&A checkpoints directly from the active document (loading saved progress).
-    fn launch_guided_mode(&mut self) {
-        if self.focus == FocusPane::WebLive {
-            if let Some(live) = self.live_results.get(self.selected_live).cloned() {
-                if self.offline_mode {
-                    self.status_message = "Cannot fetch live writeup in --offline mode".to_string();
-                    return;
-                }
-                self.open_guided_on_fetch = true;
-                self.status_message =
-                    format!("Fetching [{}] {} into Guided Mode (zero spoilers)...", live.source, live.title);
-                self.spawn_fetch_url(live.url, true);
-                return;
-            }
-        }
-
-        let Some(doc) = self.active_doc.clone() else {
-            self.status_message = "Select a challenge or guide first, then press `G` for Guided Mode".to_string();
-            return;
-        };
-
-        // If this is a short `ctfsearch` pointer stub linking to an upstream writeup, fetch it directly into Guided Mode!
-        if doc.repo == "ctfsearch" && doc.normalized.len() < 900 && !self.offline_mode {
-            if let Some(ext) = self
-                .rendered_links
-                .iter()
-                .find(|l| l.kind == LinkKind::External)
-                .cloned()
-            {
-                self.open_guided_on_fetch = true;
-                self.status_message =
-                    format!("Fetching full writeup into Guided Mode: {}...", ext.url);
-                self.spawn_fetch_url(ext.url, true);
-                return;
-            }
-        }
-
-        let mut session = generate_guided_session(&doc);
-        apply_saved_progress(&self.paths.guided_progress_file, &mut session);
-        self.modal = ActiveModal::GuidedMode {
-            session: Box::new(session),
-        };
-    }
-
     fn open_context_menu_at(&mut self, col: u16, row: u16, regions: &LayoutRegions) {
         let mut items: Vec<ContextMenuItem> = Vec::new();
 
@@ -1282,15 +1212,6 @@ impl AppState {
                     action: ContextAction::OpenWebLive {
                         title: live.title.clone(),
                         url: live.url.clone(),
-                        guided: false,
-                    },
-                });
-                items.push(ContextMenuItem {
-                    label: "Guided Mode (G)".to_string(),
-                    action: ContextAction::OpenWebLive {
-                        title: live.title.clone(),
-                        url: live.url.clone(),
-                        guided: true,
                     },
                 });
                 items.push(ContextMenuItem {
@@ -1317,10 +1238,6 @@ impl AppState {
                 items.push(ContextMenuItem {
                     label: "Open Guide".to_string(),
                     action: ContextAction::OpenLocalDoc(hit.id),
-                });
-                items.push(ContextMenuItem {
-                    label: "Guided Mode (G)".to_string(),
-                    action: ContextAction::OpenGuided,
                 });
                 items.push(ContextMenuItem {
                     label: "Copy Title".to_string(),
@@ -1397,10 +1314,6 @@ impl AppState {
             }
 
             items.push(ContextMenuItem {
-                label: "Guided Mode (G)".to_string(),
-                action: ContextAction::OpenGuided,
-            });
-            items.push(ContextMenuItem {
                 label: if self.active_doc_bookmarked {
                     "Remove Bookmark".to_string()
                 } else {
@@ -1469,7 +1382,6 @@ impl AppState {
                 self.focus = FocusPane::Search;
                 self.spawn_search();
             }
-            ContextAction::OpenGuided => self.launch_guided_mode(),
             ContextAction::OpenUrl(url) => match open_url_in_browser(&url) {
                 Ok(()) => self.status_message = format!("Opened: {url}"),
                 Err(err) => self.status_message = format!("Open error: {err}"),
@@ -1488,13 +1400,8 @@ impl AppState {
                 self.spawn_load_document(doc_id);
                 self.focus = FocusPane::Reader;
             }
-            ContextAction::OpenWebLive { title, url, guided } => {
-                self.open_guided_on_fetch = guided;
-                self.status_message = if guided {
-                    format!("Fetching {title} into Guided Mode (zero spoilers)...")
-                } else {
-                    format!("Fetching & indexing {title}...")
-                };
+            ContextAction::OpenWebLive { title, url } => {
+                self.status_message = format!("Fetching & indexing {title}...");
                 self.spawn_fetch_url(url, true);
             }
         }
@@ -1536,7 +1443,6 @@ impl AppState {
                     }
                 }
             }
-            StatusAction::Guided => self.launch_guided_mode(),
             StatusAction::Code => self.open_code_extractor(),
             StatusAction::Outline => self.open_outline_modal(),
             StatusAction::Refs => self.open_references_modal(),
@@ -1987,28 +1893,6 @@ impl AppState {
                     _ => {}
                 }
             }
-            ActiveModal::GuidedMode { session } => {
-                let inner_y = mouse.row.saturating_sub(rect.y.saturating_add(1)) as usize;
-                let total = session.steps.len();
-                if total == 0 {
-                    return;
-                }
-                match mouse.kind {
-                    MouseEventKind::ScrollDown => {
-                        session.current = (session.current + 1) % total;
-                        session.feedback = None;
-                    }
-                    MouseEventKind::ScrollUp => {
-                        session.current = (session.current + total - 1) % total;
-                        session.feedback = None;
-                    }
-                    MouseEventKind::Down(MouseButton::Left) if list_offset + inner_y < total => {
-                        session.current = list_offset + inner_y;
-                        session.feedback = None;
-                    }
-                    _ => {}
-                }
-            }
             _ => {}
         }
     }
@@ -2103,10 +1987,6 @@ impl AppState {
                 if self.reader_fullscreen {
                     self.focus = FocusPane::Reader;
                 }
-                return;
-            }
-            KeyCode::Char('G') => {
-                self.launch_guided_mode();
                 return;
             }
             KeyCode::Char('T') => {
@@ -2975,106 +2855,6 @@ impl AppState {
                 }
                 _ => {
                     self.modal = ActiveModal::ImageViewer { images, selected };
-                }
-            },
-            ActiveModal::GuidedMode { mut session } => match key.code {
-                KeyCode::Esc => {
-                    save_guided_progress(&self.paths.guided_progress_file, &session);
-                    self.status_message = format!(
-                        "Guided Mode saved ({}/{} solved · {} pts)",
-                        session.solved_count(),
-                        session.steps.len(),
-                        session.score()
-                    );
-                }
-                KeyCode::Tab | KeyCode::Down => {
-                    if !session.steps.is_empty() {
-                        session.current = (session.current + 1) % session.steps.len();
-                        session.feedback = None;
-                    }
-                    self.modal = ActiveModal::GuidedMode { session };
-                }
-                KeyCode::BackTab | KeyCode::Up => {
-                    if !session.steps.is_empty() {
-                        session.current =
-                            (session.current + session.steps.len() - 1) % session.steps.len();
-                        session.feedback = None;
-                    }
-                    self.modal = ActiveModal::GuidedMode { session };
-                }
-                KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    let tier = session.request_hint();
-                    session.feedback = Some((
-                        true,
-                        format!("Unlocked Hint {tier}/3 (methodology guidance, no spoilers)."),
-                    ));
-                    save_guided_progress(&self.paths.guided_progress_file, &session);
-                    self.modal = ActiveModal::GuidedMode { session };
-                }
-                KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    session.reveal_current();
-                    save_guided_progress(&self.paths.guided_progress_file, &session);
-                    self.modal = ActiveModal::GuidedMode { session };
-                }
-                KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    if session.solved.contains(&session.current) {
-                        if let Some(cmd) = session
-                            .steps
-                            .get(session.current)
-                            .and_then(|s| s.reference_cmd.as_deref())
-                        {
-                            let filled = inject_variables(cmd, &self.vars.vars);
-                            match copy_to_clipboard(&filled) {
-                                Ok(_) => {
-                                    session.feedback = Some((
-                                        true,
-                                        "Copied unlocked reference command to clipboard!".to_string(),
-                                    ));
-                                }
-                                Err(err) => {
-                                    session.feedback =
-                                        Some((false, format!("Clipboard error: {err}")));
-                                }
-                            }
-                        } else {
-                            session.feedback = Some((
-                                false,
-                                "No reference command attached to this step.".to_string(),
-                            ));
-                        }
-                    } else {
-                        session.feedback = Some((
-                            false,
-                            "Solve or reveal this checkpoint first to unlock its command."
-                                .to_string(),
-                        ));
-                    }
-                    self.modal = ActiveModal::GuidedMode { session };
-                }
-                KeyCode::Enter => {
-                    if session.solved.contains(&session.current) {
-                        if session.current + 1 < session.steps.len() {
-                            session.current += 1;
-                            session.feedback = None;
-                        }
-                    } else {
-                        session.submit_answer();
-                        save_guided_progress(&self.paths.guided_progress_file, &session);
-                    }
-                    self.modal = ActiveModal::GuidedMode { session };
-                }
-                KeyCode::Backspace => {
-                    session.input.pop();
-                    self.modal = ActiveModal::GuidedMode { session };
-                }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    if !session.solved.contains(&session.current) {
-                        session.input.push(c);
-                    }
-                    self.modal = ActiveModal::GuidedMode { session };
-                }
-                _ => {
-                    self.modal = ActiveModal::GuidedMode { session };
                 }
             },
             ActiveModal::ContextMenu {

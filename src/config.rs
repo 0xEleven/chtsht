@@ -251,6 +251,89 @@ url = "https://github.com/swisskyrepo/HardwareAllTheThings.git"
 category = "hardware"
 format = "markdown"
 
+[[repos]]
+name = "exploit-notes"
+url = "https://github.com/hdks-bug/exploitnotes.git"
+category = "pentest"
+format = "markdown"
+
+[[repos]]
+name = "htb-cyber-apocalypse-2024"
+url = "https://github.com/hackthebox/cyber-apocalypse-2024.git"
+category = "ctf-writeups"
+format = "markdown"
+
+[[repos]]
+name = "htb-cyber-apocalypse-2025"
+url = "https://github.com/hackthebox/cyber-apocalypse-2025.git"
+category = "ctf-writeups"
+format = "markdown"
+
+[[repos]]
+name = "htb-uni-ctf-2023"
+url = "https://github.com/hackthebox/uni-ctf-2023.git"
+category = "ctf-writeups"
+format = "markdown"
+
+[[repos]]
+name = "htb-business-ctf-2024"
+url = "https://github.com/hackthebox/business-ctf-2024.git"
+category = "ctf-writeups"
+format = "markdown"
+
+[[repos]]
+name = "goad-ad-labs"
+url = "https://github.com/Orange-Cyberdefense/GOAD.git"
+category = "ad"
+format = "markdown"
+sparse_paths = ["docs"]
+
+[[repos]]
+name = "xapax-security"
+url = "https://github.com/xapax/security.git"
+category = "pentest"
+format = "markdown"
+
+[[repos]]
+name = "ignite-mindmaps"
+url = "https://github.com/Ignitetechnologies/Mindmap.git"
+category = "pentest"
+format = "markdown"
+
+# ==============================================================================
+# Forensics, DFIR, Malware Analysis & OSINT
+# ==============================================================================
+
+[[repos]]
+name = "awesome-forensics"
+url = "https://github.com/cugu/awesome-forensics.git"
+category = "forensics"
+format = "markdown"
+
+[[repos]]
+name = "awesome-malware-analysis"
+url = "https://github.com/rshipp/awesome-malware-analysis.git"
+category = "forensics"
+format = "markdown"
+
+[[repos]]
+name = "awesome-incident-response"
+url = "https://github.com/meirwah/awesome-incident-response.git"
+category = "forensics"
+format = "markdown"
+
+[[repos]]
+name = "awesome-osint"
+url = "https://github.com/jivoi/awesome-osint.git"
+category = "osint"
+format = "markdown"
+
+[[repos]]
+name = "awesome-web-security"
+url = "https://github.com/qazbnm456/awesome-web-security.git"
+category = "web"
+format = "markdown"
+
 # ==============================================================================
 # Web, API & Mobile Security (OWASP)
 # ==============================================================================
@@ -400,6 +483,27 @@ category = "web"
 max_pages = 20
 
 [[sources]]
+name = "the-dfir-report"
+kind = "rss"
+url = "https://thedfirreport.com/feed/"
+category = "forensics"
+max_pages = 20
+
+[[sources]]
+name = "specterops-blog"
+kind = "rss"
+url = "https://posts.specterops.io/feed"
+category = "ad"
+max_pages = 20
+
+[[sources]]
+name = "project-zero"
+kind = "rss"
+url = "https://googleprojectzero.blogspot.com/feeds/posts/default"
+category = "pwn"
+max_pages = 20
+
+[[sources]]
 name = "rust-blog"
 kind = "rss"
 url = "https://blog.rust-lang.org/feed.xml"
@@ -454,7 +558,6 @@ pub struct AppPaths {
     pub theme_file: PathBuf,
     pub last_sync_file: PathBuf,
     pub update_check_file: PathBuf,
-    pub guided_progress_file: PathBuf,
     pub db_path: PathBuf,
 }
 
@@ -493,7 +596,6 @@ impl AppPaths {
         let theme_file = config_dir.join("theme");
         let last_sync_file = data_dir.join("last_sync");
         let update_check_file = data_dir.join("update_check.json");
-        let guided_progress_file = data_dir.join("guided_progress.json");
         let db_path = data_dir.join("index.db");
 
         Self {
@@ -509,7 +611,6 @@ impl AppPaths {
             theme_file,
             last_sync_file,
             update_check_file,
-            guided_progress_file,
             db_path,
         }
     }

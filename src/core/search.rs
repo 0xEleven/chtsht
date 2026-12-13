@@ -590,9 +590,15 @@ fn run_fts_query(
                 - CASE d.repo
                     WHEN 'hacktricks'                   THEN 2.5
                     WHEN 'payloads-all-the-things'      THEN 2.5
+                    WHEN 'exploit-notes'                THEN 2.4
                     WHEN 'mitre-attack'                 THEN 2.3
                     WHEN 'internal-all-the-things'      THEN 2.2
                     WHEN 'the-hacker-recipes'           THEN 2.2
+                    WHEN 'goad-ad-labs'                 THEN 2.0
+                    WHEN 'htb-cyber-apocalypse-2025'    THEN 2.0
+                    WHEN 'htb-cyber-apocalypse-2024'    THEN 2.0
+                    WHEN 'htb-business-ctf-2024'        THEN 1.9
+                    WHEN 'htb-uni-ctf-2023'             THEN 1.9
                     WHEN 'trailofbits-testing-handbook' THEN 2.0
                     WHEN 'ir0nstone-cybersec-notes'     THEN 2.0
                     WHEN 'owasp-cheatsheets'            THEN 2.0
