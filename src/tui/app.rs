@@ -11,11 +11,16 @@ use crate::core::live_search::live_web_search;
 use crate::core::models::{Document, FetchedPage, LiveSearchResult, SearchHit, SyncEvent};
 use crate::core::search::search_documents;
 use crate::core::sync::sync_repos;
+use crate::core::updater::check_for_update_cached;
 use crate::error::Result;
+use crate::tui::images::{load_image_async, resolve_image_source, ImageManager, ResolvedImageSource};
 use crate::tui::layout::draw;
 use crate::tui::modals::{ActiveModal, VarEditState};
-use crate::tui::renderer::{MarkdownRenderer, RenderedCodeBlock, RenderedHeading, RenderedLink};
+use crate::tui::renderer::{
+    MarkdownRenderer, RenderedCodeBlock, RenderedHeading, RenderedImage, RenderedLink,
+};
 use crate::tui::theme::{ThemeKind, ThemePalette};
+use image::DynamicImage;
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -179,6 +184,11 @@ pub enum AppMessage {
     BackgroundFinished(String),
     SilentSyncProgress(String),
     SilentSyncFinished(String),
+    ImageLoaded {
+        key: String,
+        result: std::result::Result<Arc<DynamicImage>, String>,
+    },
+    UpdateAvailable(String),
 }
 
 /// Elm-style TUI application state.
@@ -223,6 +233,8 @@ pub struct AppState {
     pub rendered_links: Vec<RenderedLink>,
     pub rendered_code_blocks: Vec<RenderedCodeBlock>,
     pub rendered_headings: Vec<RenderedHeading>,
+    pub rendered_images: Vec<RenderedImage>,
+    pub image_manager: RefCell<ImageManager>,
     pub last_reader_width: usize,
     pub reader_scroll: u16,
     pub reader_fullscreen: bool,
@@ -235,6 +247,7 @@ pub struct AppState {
     pub theme: ThemePalette,
     pub vars: RuntimeVars,
     pub status_message: String,
+    pub available_update: Option<String>,
     pub regions: RefCell<LayoutRegions>,
 }
 
@@ -281,6 +294,11 @@ pub async fn run_tui(
     };
 
     let _guard = TerminalGuard::enter()?;
+    // Detect terminal graphics protocol (Kitty/Sixel/iTerm2/Halfblocks) after alternate screen,
+    // before crossterm EventStream claims stdin.
+    let image_manager = ImageManager::detect();
+    let inline_images_enabled = image_manager.inline_enabled;
+
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
@@ -293,7 +311,13 @@ pub async fn run_tui(
 
     let init_width = terminal.size().map(|s| s.width as usize).unwrap_or(90);
     let reader_wrap_w = ((init_width * 2) / 3).saturating_sub(6).max(40);
-    let welcome_rendered = renderer.render_with_meta(WELCOME_MARKDOWN, &theme, reader_wrap_w, None);
+    let welcome_rendered = renderer.render_with_meta(
+        WELCOME_MARKDOWN,
+        &theme,
+        reader_wrap_w,
+        None,
+        inline_images_enabled,
+    );
     let start_query = initial_query.unwrap_or_default();
     let has_initial_query = !start_query.is_empty();
     let initial_screen = if has_initial_query {
@@ -348,6 +372,8 @@ pub async fn run_tui(
         rendered_links: welcome_rendered.links,
         rendered_code_blocks: welcome_rendered.code_blocks,
         rendered_headings: welcome_rendered.headings,
+        rendered_images: welcome_rendered.images,
+        image_manager: RefCell::new(image_manager),
         last_reader_width: reader_wrap_w,
         reader_scroll: 0,
         reader_fullscreen: false,
@@ -358,12 +384,16 @@ pub async fn run_tui(
         theme,
         vars,
         status_message: String::new(),
+        available_update: None,
         regions: RefCell::new(LayoutRegions::default()),
     };
 
     app.spawn_load_stats();
     if should_sync {
         app.spawn_silent_background_sync();
+    }
+    if !offline_mode {
+        app.spawn_update_check();
     }
     if has_initial_query {
         app.spawn_search();
@@ -513,8 +543,9 @@ impl AppState {
                 self.in_doc_find_query.clear();
                 self.find_matches.clear();
                 self.find_match_idx = 0;
-                self.apply_rendered_markdown(&doc.normalized);
+                let normalized = doc.normalized.clone();
                 self.active_doc = Some(doc);
+                self.apply_rendered_markdown(&normalized);
                 self.reader_scroll = 0;
             }
             AppMessage::LiveSearchCompleted(res) => {
@@ -555,7 +586,7 @@ impl AppState {
                     if auto_save {
                         self.spawn_save_page(page, "web-notes".to_string(), "notes".to_string());
                     } else {
-                        self.apply_rendered_markdown(&page.markdown);
+                        let md = page.markdown.clone();
                         self.active_doc = Some(Document {
                             id: -1,
                             filepath: page.url.clone(),
@@ -563,9 +594,10 @@ impl AppState {
                             category: "web".to_string(),
                             title: page.title.clone(),
                             sha256: String::new(),
-                            normalized: page.markdown.clone(),
+                            normalized: md.clone(),
                             updated_at: 0,
                         });
+                        self.apply_rendered_markdown(&md);
                         self.reader_scroll = 0;
 
                         if let ActiveModal::UrlFetch {
@@ -645,6 +677,12 @@ impl AppState {
                     self.spawn_search();
                 }
             }
+            AppMessage::ImageLoaded { key, result } => {
+                self.image_manager.borrow_mut().insert_result(key, result);
+            }
+            AppMessage::UpdateAvailable(tag) => {
+                self.available_update = Some(tag);
+            }
         }
     }
 
@@ -667,20 +705,85 @@ impl AppState {
         } else {
             Some(self.in_doc_find_query.as_str())
         };
+        let inline_images = self.image_manager.borrow().inline_enabled;
         let rendered = self.renderer.render_with_meta(
             markdown,
             &self.theme,
             self.last_reader_width,
             find_q,
+            inline_images,
         );
         self.rendered_doc = rendered.text;
         self.rendered_links = rendered.links;
         self.rendered_code_blocks = rendered.code_blocks;
         self.rendered_headings = rendered.headings;
-        self.find_matches = rendered.find_matches;
-        if self.find_match_idx >= self.find_matches.len() {
+        self.rendered_images = rendered.images;
+        if self.find_match_idx >= rendered.find_matches.len() {
             self.find_match_idx = 0;
         }
+        self.find_matches = rendered.find_matches;
+        self.prefetch_rendered_images();
+    }
+
+    fn prefetch_rendered_images(&self) {
+        if self.rendered_images.is_empty() {
+            return;
+        }
+        let doc_fp = self.active_doc.as_ref().map(|d| d.filepath.as_str());
+        for img in &self.rendered_images {
+            let key = img.src.clone();
+            let should_load = self.image_manager.borrow_mut().mark_loading_if_new(&key);
+            if !should_load {
+                continue;
+            }
+            let source = resolve_image_source(&key, doc_fp);
+            let client = self.http_client.clone();
+            let cache_dir = self.paths.images_cache_dir.clone();
+            let offline = self.offline_mode;
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                let result = load_image_async(client, cache_dir, source, offline).await;
+                let _ = tx.send(AppMessage::ImageLoaded { key, result }).await;
+            });
+        }
+    }
+
+    fn open_image_viewer(&mut self, initial_idx: usize) {
+        if self.rendered_images.is_empty() {
+            self.status_message = "No images in the active document".to_string();
+            return;
+        }
+        let selected = initial_idx.min(self.rendered_images.len().saturating_sub(1));
+        self.modal = ActiveModal::ImageViewer {
+            images: self.rendered_images.clone(),
+            selected,
+        };
+    }
+
+    fn toggle_inline_images(&mut self) {
+        let now_enabled = {
+            let mut mgr = self.image_manager.borrow_mut();
+            mgr.inline_enabled = !mgr.inline_enabled;
+            mgr.inline_enabled
+        };
+        let proto = self.image_manager.borrow().protocol_label();
+        self.rerender_active_document();
+        self.status_message = if now_enabled {
+            format!("Inline images ON ({proto})")
+        } else {
+            "Inline images OFF (compact badges — click or press `i` to view)".to_string()
+        };
+    }
+
+    fn spawn_update_check(&self) {
+        let client = self.http_client.clone();
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            if let Some(tag) = check_for_update_cached(&client, &paths).await {
+                let _ = tx.send(AppMessage::UpdateAvailable(tag)).await;
+            }
+        });
     }
 
     fn rerender_active_document(&mut self) {
@@ -905,7 +1008,18 @@ impl AppState {
                     return;
                 }
 
-                // 2. Exact visual-line hit test for one-click command copy
+                // 2. Exact visual-line hit test for clickable inline images (opens Lightbox modal)
+                if let Some((img_idx, _)) = self
+                    .rendered_images
+                    .iter()
+                    .enumerate()
+                    .find(|(_, img)| doc_line >= img.start_line && doc_line <= img.end_line)
+                {
+                    self.open_image_viewer(img_idx);
+                    return;
+                }
+
+                // 3. Exact visual-line hit test for one-click command copy
                 if let Some(block) = self
                     .rendered_code_blocks
                     .iter()
@@ -991,7 +1105,7 @@ impl AppState {
         list_rect: Option<Rect>,
         list_offset: usize,
     ) {
-        if matches!(self.modal, ActiveModal::Help) {
+        if matches!(self.modal, ActiveModal::Help | ActiveModal::ImageViewer { .. }) {
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                 self.modal = ActiveModal::None;
             }
@@ -1304,6 +1418,14 @@ impl AppState {
             }
             KeyCode::Char('o') => {
                 self.open_references_modal();
+                return;
+            }
+            KeyCode::Char('i') => {
+                self.open_image_viewer(0);
+                return;
+            }
+            KeyCode::Char('I') => {
+                self.toggle_inline_images();
                 return;
             }
             KeyCode::Char('b') => {
@@ -2071,6 +2193,41 @@ impl AppState {
                     self.modal = ActiveModal::Bookmarks { items, selected };
                 }
             },
+            ActiveModal::ImageViewer {
+                images,
+                mut selected,
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Right | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('n') => {
+                    if !images.is_empty() {
+                        selected = (selected + 1) % images.len();
+                    }
+                    self.modal = ActiveModal::ImageViewer { images, selected };
+                }
+                KeyCode::Left | KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('p') => {
+                    if !images.is_empty() {
+                        selected = (selected + images.len() - 1) % images.len();
+                    }
+                    self.modal = ActiveModal::ImageViewer { images, selected };
+                }
+                KeyCode::Char('o') | KeyCode::Enter => {
+                    if let Some(img) = images.get(selected) {
+                        let doc_fp = self.active_doc.as_ref().map(|d| d.filepath.as_str());
+                        match open_image_externally(&img.src, doc_fp) {
+                            Ok(opened) => {
+                                self.status_message = format!("Opened image: {opened}");
+                            }
+                            Err(err) => {
+                                self.status_message = format!("Open image error: {err}");
+                            }
+                        }
+                    }
+                    self.modal = ActiveModal::ImageViewer { images, selected };
+                }
+                _ => {
+                    self.modal = ActiveModal::ImageViewer { images, selected };
+                }
+            },
             ActiveModal::Help => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {}
                 _ => {
@@ -2508,4 +2665,61 @@ fn open_url_in_browser(raw_url: &str) -> std::io::Result<()> {
         .stderr(Stdio::null())
         .spawn()?;
     Ok(())
+}
+
+/// Safely open a resolved remote image URL or existing local image file in the system viewer.
+fn open_image_externally(src: &str, doc_filepath: Option<&str>) -> std::io::Result<String> {
+    use std::process::{Command, Stdio};
+
+    match resolve_image_source(src, doc_filepath) {
+        ResolvedImageSource::RemoteUrl(url) => {
+            open_url_in_browser(&url)?;
+            Ok(url)
+        }
+        ResolvedImageSource::LocalFile(path) => {
+            if !path.exists() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("Image not found on disk: {}", path.display()),
+                ));
+            }
+            let path_str = path.to_string_lossy().to_string();
+            if path_str.starts_with('-') || path_str.chars().any(char::is_control) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Unsafe local image path rejected",
+                ));
+            }
+
+            #[cfg(target_os = "macos")]
+            let opener = "open";
+            #[cfg(target_os = "windows")]
+            let opener = "cmd";
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            let opener = "xdg-open";
+
+            let mut cmd = Command::new(opener);
+            #[cfg(target_os = "windows")]
+            cmd.args(["/C", "start", "", &path_str]);
+            #[cfg(not(target_os = "windows"))]
+            cmd.arg(&path_str);
+
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            Ok(path_str)
+        }
+        ResolvedImageSource::Unsupported(reason) => {
+            if src.starts_with("http://") || src.starts_with("https://") {
+                open_url_in_browser(src)?;
+                Ok(src.to_string())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    reason,
+                ))
+            }
+        }
+    }
 }

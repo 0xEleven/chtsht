@@ -17,6 +17,7 @@ use core::live_search::live_web_search;
 use core::models::SyncEvent;
 use core::search::search_documents;
 use core::sync::sync_repos;
+use core::updater::{run_self_update, UpdateOutcome, CURRENT_VERSION};
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
@@ -89,6 +90,17 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(Commands::Doctor) => {
             run_cli_doctor(&paths)?;
+        }
+        Some(Commands::Update {
+            check,
+            force,
+            version,
+            from_source,
+        }) => {
+            if cli.offline {
+                anyhow::bail!("Cannot run `chtsht update` while `--offline` is set.");
+            }
+            run_cli_update(&paths, check, force, version.as_deref(), from_source).await?;
         }
         Some(Commands::Db { action }) => match action {
             DbAction::Optimize => {
@@ -399,6 +411,7 @@ fn run_cli_show(paths: &AppPaths, query: &str, category: Option<&str>) -> anyhow
 
 fn run_cli_doctor(paths: &AppPaths) -> anyhow::Result<()> {
     println!("chtsht doctor — environment & index diagnostics\n");
+    println!("  version    : v{CURRENT_VERSION} ({})", core::updater::current_target_triple());
 
     let git_ver = std::process::Command::new("git")
         .arg("--version")
@@ -467,5 +480,79 @@ fn run_cli_doctor(paths: &AppPaths) -> anyhow::Result<()> {
         cats.len(),
         db_bytes as f64 / (1024.0 * 1024.0)
     );
+    println!("  img cache  : {}", paths.images_cache_dir.display());
+    Ok(())
+}
+
+async fn run_cli_update(
+    paths: &AppPaths,
+    check_only: bool,
+    force: bool,
+    version: Option<&str>,
+    from_source: bool,
+) -> anyhow::Result<()> {
+    let client = build_http_client().context("Failed to initialize HTTP client")?;
+    let outcome = run_self_update(&client, paths, check_only, force, version, from_source).await?;
+
+    match outcome {
+        UpdateOutcome::AlreadyUpToDate { current, latest } => {
+            println!("chtsht is already up to date ({current}, latest: {latest}).");
+        }
+        UpdateOutcome::UpdateAvailable {
+            current,
+            latest,
+            release_url,
+        } => {
+            println!("Update available: {current} -> {latest}");
+            println!("  Release notes: {release_url}");
+            println!("  Run `chtsht update` to install it in-place.");
+        }
+        UpdateOutcome::UpdatedBinary {
+            from,
+            to,
+            exe_path,
+            verified_sha256,
+            sources_merged,
+        } => {
+            let sig = if verified_sha256 {
+                "SHA-256 verified"
+            } else {
+                "installed"
+            };
+            println!("Updated chtsht: {from} -> {to} ({sig})");
+            println!("  Binary: {}", exe_path.display());
+            if sources_merged.repos_added > 0
+                || sources_merged.local_added > 0
+                || sources_merged.feeds_added > 0
+            {
+                println!(
+                    "  Merged new built-in sources: +{} repos, +{} local, +{} feeds (run `chtsht sync` to fetch).",
+                    sources_merged.repos_added,
+                    sources_merged.local_added,
+                    sources_merged.feeds_added
+                );
+            }
+        }
+        UpdateOutcome::UpdatedFromSource {
+            from,
+            exe_path,
+            sources_merged,
+        } => {
+            println!("Rebuilt & updated chtsht from source (previous: {from}).");
+            println!("  Binary: {}", exe_path.display());
+            if sources_merged.repos_added > 0
+                || sources_merged.local_added > 0
+                || sources_merged.feeds_added > 0
+            {
+                println!(
+                    "  Merged new built-in sources: +{} repos, +{} local, +{} feeds (run `chtsht sync` to fetch).",
+                    sources_merged.repos_added,
+                    sources_merged.local_added,
+                    sources_merged.feeds_added
+                );
+            }
+        }
+    }
+
     Ok(())
 }

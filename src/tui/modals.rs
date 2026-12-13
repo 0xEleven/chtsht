@@ -1,12 +1,14 @@
 use crate::core::extractor::inject_variables;
 use crate::core::models::{CodeBlock, FetchedPage, LiveSearchResult, SearchHit};
-use crate::tui::renderer::{RenderedHeading, RenderedLink};
+use crate::tui::images::ImageManager;
+use crate::tui::renderer::{RenderedHeading, RenderedImage, RenderedLink};
 use crate::tui::theme::ThemePalette;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 /// Editing state inside the Runtime Variables modal.
@@ -63,6 +65,10 @@ pub enum ActiveModal {
         items: Vec<SearchHit>,
         selected: usize,
     },
+    ImageViewer {
+        images: Vec<RenderedImage>,
+        selected: usize,
+    },
     Help,
 }
 
@@ -72,6 +78,7 @@ pub fn render_modal(
     modal: &ActiveModal,
     vars: &BTreeMap<String, String>,
     theme: &ThemePalette,
+    image_manager: &RefCell<ImageManager>,
 ) -> Option<(Rect, usize)> {
     match modal {
         ActiveModal::None => None,
@@ -140,6 +147,10 @@ pub fn render_modal(
         }
         ActiveModal::Bookmarks { items, selected } => {
             Some(render_bookmarks_modal(frame, items, *selected, theme))
+        }
+        ActiveModal::ImageViewer { images, selected } => {
+            render_image_viewer_modal(frame, images, *selected, theme, image_manager);
+            None
         }
         ActiveModal::Help => {
             render_help_modal(frame, theme);
@@ -890,8 +901,9 @@ fn render_help_modal(frame: &mut Frame, theme: &ThemePalette) {
         row("t", "Jump to section (Table of Contents outline)"),
         row("Ctrl+F  n/N", "Find inside active document (next / previous)"),
         Line::default(),
-        section("Commands, Links & Bookmarks"),
+        section("Commands, Images, Links & Bookmarks"),
         row("Click code / y", "Copy command with vars.toml & {{arg|default}} filled"),
+        row("Click img / i", "Open full-resolution Image Lightbox (`I` toggles inline images)"),
         row("Click link / o", "Open reference in browser (right-click fetches in-app)"),
         row("b / B", "Toggle bookmark on active guide / open Bookmarks"),
         row("v", "Edit runtime variables (HOST, LHOST, USER, etc.)"),
@@ -910,6 +922,111 @@ fn render_help_modal(frame: &mut Frame, theme: &ThemePalette) {
     ];
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn render_image_viewer_modal(
+    frame: &mut Frame,
+    images: &[RenderedImage],
+    selected: usize,
+    theme: &ThemePalette,
+    image_manager: &RefCell<ImageManager>,
+) {
+    let area = centered_rect(88, 86, frame.area());
+    frame.render_widget(Clear, area);
+
+    let mut mgr = image_manager.borrow_mut();
+    let proto_label = mgr.protocol_label();
+    let high_res = mgr.is_high_res();
+
+    let (title, status_line, img_key) = if let Some(img) = images.get(selected) {
+        let label = if !img.alt.is_empty() {
+            img.alt.as_str()
+        } else {
+            img.src.rsplit('/').next().unwrap_or(&img.src)
+        };
+        let status = mgr.status_text(&img.src);
+        (
+            format!(
+                " 🖼 Image {}/{} · {} ({}) ",
+                selected + 1,
+                images.len(),
+                label.chars().take(48).collect::<String>(),
+                proto_label
+            ),
+            format!(" {}  ·  {} ", img.src, status),
+            Some(img.src.clone()),
+        )
+    } else {
+        (
+            format!(" 🖼 Images ({proto_label}) "),
+            " No images in the active document.".to_string(),
+            None,
+        )
+    };
+
+    let outer = Block::default()
+        .title(Span::styled(title, theme.title_style(true)))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(true))
+        .style(Style::default().bg(theme.modal_bg));
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(4),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    if let Some(key) = img_key {
+        let drawn = mgr.render_modal(frame, chunks[0], &key);
+        if !drawn {
+            let status = mgr.status_text(&key);
+            let msg = format!(
+                "\n  Image preview: {status}\n\n  Source: {key}\n\n  Press `o` to open in your system image viewer / browser."
+            );
+            frame.render_widget(
+                Paragraph::new(msg)
+                    .style(theme.muted_style())
+                    .wrap(Wrap { trim: false }),
+                chunks[0],
+            );
+        }
+    } else {
+        frame.render_widget(
+            Paragraph::new("No Markdown or HTML images found in this document.")
+                .style(theme.muted_style()),
+            chunks[0],
+        );
+    }
+
+    frame.render_widget(
+        Paragraph::new(status_line).style(Style::default().fg(theme.muted)),
+        chunks[1],
+    );
+
+    let mut help_spans = vec![
+        Span::styled("←/→ or n/p", theme.key_badge()),
+        Span::raw(" prev/next  "),
+        Span::styled("o", theme.key_badge()),
+        Span::raw(" open external  "),
+        Span::styled("Esc", theme.key_badge()),
+        Span::raw(" close"),
+    ];
+    if !high_res {
+        help_spans.push(Span::styled(
+            "   (Halfblocks mode — use Kitty/Ghostty/WezTerm or `o` for full HD)",
+            Style::default().fg(theme.warning),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(help_spans)).style(theme.muted_style()),
+        chunks[2],
+    );
 }
 
 /// Compute a centered rectangle occupying `percent_x` by `percent_y` of `area`.

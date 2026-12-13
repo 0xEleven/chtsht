@@ -112,7 +112,13 @@ pub fn draw(frame: &mut Frame, app: &AppState) {
         }
     }
 
-    let modal_meta = render_modal(frame, &app.modal, &app.vars.vars, &app.theme);
+    let modal_meta = render_modal(
+        frame,
+        &app.modal,
+        &app.vars.vars,
+        &app.theme,
+        &app.image_manager,
+    );
     regions.modal_list = modal_meta.map(|(r, _)| r);
     regions.modal_list_offset = modal_meta.map(|(_, off)| off).unwrap_or(0);
     *app.regions.borrow_mut() = regions;
@@ -601,6 +607,63 @@ fn render_reader(
     let paragraph = Paragraph::new(app.rendered_doc.clone()).scroll((app.reader_scroll, 0));
     frame.render_widget(paragraph, text_area);
 
+    // Render inline Markdown/HTML images over their reserved visual line slots with viewport clipping.
+    if !app.rendered_images.is_empty() && text_area.width >= 8 && text_area.height >= 2 {
+        let scroll_top = app.reader_scroll as usize;
+        let scroll_bottom = scroll_top + text_area.height as usize;
+        let mut mgr = app.image_manager.borrow_mut();
+
+        for img in &app.rendered_images {
+            if img.image_height == 0 {
+                continue;
+            }
+            let img_top = img.image_start_line;
+            let img_bottom = img_top + img.image_height;
+            if img_bottom <= scroll_top || img_top >= scroll_bottom {
+                continue;
+            }
+
+            let vis_top = img_top.max(scroll_top);
+            let vis_bottom = img_bottom.min(scroll_bottom);
+            let vis_h = vis_bottom.saturating_sub(vis_top);
+            if vis_h == 0 {
+                continue;
+            }
+
+            let clip_top = vis_top.saturating_sub(img_top);
+            let clip_bottom = img_bottom.saturating_sub(vis_bottom);
+            let rect = Rect {
+                x: text_area.x.saturating_add(2),
+                y: text_area.y.saturating_add((vis_top - scroll_top) as u16),
+                width: text_area.width.saturating_sub(4).max(4),
+                height: vis_h as u16,
+            };
+
+            let drawn = mgr.render_inline(
+                frame,
+                rect,
+                &img.src,
+                clip_top,
+                img.image_height,
+                clip_bottom,
+            );
+
+            if !drawn && clip_top == 0 && vis_h >= 1 {
+                let status = mgr.status_text(&img.src);
+                let hint = format!("│ [{status}]  {}", img.src);
+                frame.render_widget(
+                    Paragraph::new(hint).style(theme.muted_style()),
+                    Rect {
+                        x: text_area.x,
+                        y: rect.y,
+                        width: text_area.width,
+                        height: 1,
+                    },
+                );
+            }
+        }
+    }
+
     if total_lines > body_inner.height as usize {
         let mut sb_state = ScrollbarState::new(total_lines).position(app.reader_scroll as usize);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
@@ -697,6 +760,12 @@ fn render_status_bar(
         spans.push(Span::styled(
             app.status_message.clone(),
             Style::default().fg(theme.success),
+        ));
+    } else if let Some(ver) = &app.available_update {
+        spans.push(Span::styled("  ·  ", Style::default().fg(theme.border)));
+        spans.push(Span::styled(
+            format!("↑ {ver} available (`chtsht update`)"),
+            Style::default().fg(theme.warning),
         ));
     }
 

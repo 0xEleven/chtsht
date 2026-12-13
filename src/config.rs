@@ -435,11 +435,13 @@ pub struct AppPaths {
     pub data_dir: PathBuf,
     pub repos_dir: PathBuf,
     pub crawled_dir: PathBuf,
+    pub images_cache_dir: PathBuf,
     pub repos_toml: PathBuf,
     pub feeds_toml: PathBuf,
     pub vars_toml: PathBuf,
     pub theme_file: PathBuf,
     pub last_sync_file: PathBuf,
+    pub update_check_file: PathBuf,
     pub db_path: PathBuf,
 }
 
@@ -470,11 +472,13 @@ impl AppPaths {
     pub fn from_bases(config_dir: PathBuf, data_dir: PathBuf) -> Self {
         let repos_dir = data_dir.join("repos");
         let crawled_dir = data_dir.join("crawled");
+        let images_cache_dir = data_dir.join("images");
         let repos_toml = config_dir.join("repos.toml");
         let feeds_toml = config_dir.join("feeds.toml");
         let vars_toml = config_dir.join("vars.toml");
         let theme_file = config_dir.join("theme");
         let last_sync_file = data_dir.join("last_sync");
+        let update_check_file = data_dir.join("update_check.json");
         let db_path = data_dir.join("index.db");
 
         Self {
@@ -482,11 +486,13 @@ impl AppPaths {
             data_dir,
             repos_dir,
             crawled_dir,
+            images_cache_dir,
             repos_toml,
             feeds_toml,
             vars_toml,
             theme_file,
             last_sync_file,
+            update_check_file,
             db_path,
         }
     }
@@ -497,6 +503,7 @@ impl AppPaths {
         fs::create_dir_all(&self.data_dir)?;
         fs::create_dir_all(&self.repos_dir)?;
         fs::create_dir_all(&self.crawled_dir)?;
+        fs::create_dir_all(&self.images_cache_dir)?;
 
         seed_if_missing(&self.repos_toml, DEFAULT_REPOS_TOML)?;
         seed_if_missing(&self.feeds_toml, DEFAULT_FEEDS_TOML)?;

@@ -1,11 +1,16 @@
 use crate::tui::theme::ThemePalette;
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
+};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
+
+/// Number of vertical terminal rows reserved for each inline image preview inside the Reader.
+pub const INLINE_IMAGE_ROWS: usize = 14;
 
 /// A clickable hyperlink/reference tracked at its exact visual line in the Reader.
 #[derive(Debug, Clone)]
@@ -32,17 +37,29 @@ pub struct RenderedHeading {
     pub text: String,
 }
 
-/// Compiled Markdown output with exact visual-line metadata for mouse clicks, TOC, and `Ctrl+F`.
+/// A Markdown/HTML image tracked at its exact visual line span for inline graphics & lightbox zoom.
+#[derive(Debug, Clone)]
+pub struct RenderedImage {
+    pub start_line: usize,
+    pub image_start_line: usize,
+    pub image_height: usize,
+    pub end_line: usize,
+    pub alt: String,
+    pub src: String,
+}
+
+/// Compiled Markdown output with exact visual-line metadata for mouse clicks, images, TOC, and `Ctrl+F`.
 #[derive(Debug, Clone, Default)]
 pub struct RenderedDocument {
     pub text: Text<'static>,
     pub links: Vec<RenderedLink>,
     pub code_blocks: Vec<RenderedCodeBlock>,
     pub headings: Vec<RenderedHeading>,
+    pub images: Vec<RenderedImage>,
     pub find_matches: Vec<usize>,
 }
 
-/// Compiles CommonMark documents into syntax-highlighted, pre-wrapped `ratatui::text::Text`.
+/// Compiles CommonMark + GFM documents into syntax-highlighted, pre-wrapped `ratatui::text::Text`.
 pub struct MarkdownRenderer {
     syntax_set: SyntaxSet,
     theme_set: ThemeSet,
@@ -56,20 +73,23 @@ impl MarkdownRenderer {
         }
     }
 
-    /// Render Markdown with exact viewport wrapping (`wrap_width`), clickable links & code blocks,
-    /// heading outline, and optional `Ctrl+F` in-document match highlighting.
+    /// Render Markdown with exact viewport wrapping (`wrap_width`), clickable links, images & code
+    /// blocks, heading outline, aligned tables, callouts, and optional `Ctrl+F` match highlighting.
     pub fn render_with_meta(
         &self,
         markdown: &str,
         theme: &ThemePalette,
         wrap_width: usize,
         find_query: Option<&str>,
+        inline_images: bool,
     ) -> RenderedDocument {
         let max_width = wrap_width.max(24);
         let mut options = Options::empty();
         options.insert(Options::ENABLE_TABLES);
         options.insert(Options::ENABLE_STRIKETHROUGH);
         options.insert(Options::ENABLE_TASKLISTS);
+        options.insert(Options::ENABLE_FOOTNOTES);
+        options.insert(Options::ENABLE_GFM);
 
         let parser = Parser::new_ext(markdown, options);
         let mut lines: Vec<Line<'static>> = Vec::new();
@@ -78,44 +98,51 @@ impl MarkdownRenderer {
         let mut links: Vec<RenderedLink> = Vec::new();
         let mut code_blocks: Vec<RenderedCodeBlock> = Vec::new();
         let mut headings: Vec<RenderedHeading> = Vec::new();
+        let mut images: Vec<RenderedImage> = Vec::new();
 
         let mut style_stack: Vec<Style> = vec![Style::default().fg(theme.text)];
         let mut heading_level: Option<u8> = None;
         let mut heading_buf = String::new();
         let mut in_blockquote = false;
-        let mut list_depth: usize = 0;
+        let mut quote_bar_color = theme.secondary;
+        let mut quote_check_callout = false;
+        let mut list_stack: Vec<Option<u64>> = Vec::new();
 
         let mut active_link_url: Option<String> = None;
         let mut active_link_label = String::new();
+
+        let mut active_image_src: Option<String> = None;
+        let mut active_image_alt = String::new();
 
         let mut in_code_block = false;
         let mut code_lang = String::new();
         let mut code_buffer = String::new();
 
+        let mut in_table_head = false;
         let mut in_table_row = false;
+        let mut in_table_cell = false;
+        let mut table_header: Vec<String> = Vec::new();
+        let mut table_rows: Vec<Vec<String>> = Vec::new();
         let mut table_cells: Vec<String> = Vec::new();
         let mut cell_buf = String::new();
-        let mut in_table_cell = false;
-
-        let quote_bar_color = theme.secondary;
 
         let flush_line = |lines: &mut Vec<Line<'static>>,
                           spans: &mut Vec<Span<'static>>,
                           pending_links: &mut Vec<(String, String)>,
                           links: &mut Vec<RenderedLink>,
-                          quote: bool| {
+                          quote: bool,
+                          bar_color: Color| {
             if spans.is_empty() {
                 pending_links.clear();
                 return;
             }
             let start_visual_line = lines.len();
             let taken = std::mem::take(spans);
-            let wrapped = wrap_spans(taken, max_width, quote, quote_bar_color);
+            let wrapped = wrap_spans(taken, max_width, quote, bar_color);
             let end_visual_line = start_visual_line + wrapped.len().saturating_sub(1);
             lines.extend(wrapped);
 
             for (label, url) in pending_links.drain(..) {
-                // Attach the link to its exact rendered visual line (if paragraph wrapped, find exact line)
                 let matched_line = (start_visual_line..=end_visual_line)
                     .find(|&ln| {
                         let line_txt: String =
@@ -140,6 +167,7 @@ impl MarkdownRenderer {
                         &mut pending_links,
                         &mut links,
                         in_blockquote,
+                        quote_bar_color,
                     );
                     if !lines.is_empty() {
                         lines.push(Line::default());
@@ -174,6 +202,7 @@ impl MarkdownRenderer {
                         &mut pending_links,
                         &mut links,
                         in_blockquote,
+                        quote_bar_color,
                     );
                     if heading_level == Some(1) {
                         let rule_len = max_width.min(60);
@@ -189,24 +218,55 @@ impl MarkdownRenderer {
                 }
                 Event::Start(Tag::Paragraph) => {}
                 Event::End(TagEnd::Paragraph) => {
+                    if in_blockquote && quote_check_callout {
+                        quote_check_callout = false;
+                        if let Some(color) = rewrite_obsidian_callout(&mut current_spans, theme) {
+                            quote_bar_color = color;
+                        }
+                    }
                     flush_line(
                         &mut lines,
                         &mut current_spans,
                         &mut pending_links,
                         &mut links,
                         in_blockquote,
+                        quote_bar_color,
                     );
                     lines.push(Line::default());
                 }
-                Event::Start(Tag::BlockQuote(_)) => {
+                Event::Start(Tag::BlockQuote(kind)) => {
                     flush_line(
                         &mut lines,
                         &mut current_spans,
                         &mut pending_links,
                         &mut links,
                         in_blockquote,
+                        quote_bar_color,
                     );
                     in_blockquote = true;
+                    if let Some(alert_kind) = kind {
+                        let (label, color) = match alert_kind {
+                            BlockQuoteKind::Note => ("ℹ NOTE", theme.accent),
+                            BlockQuoteKind::Tip => ("✦ TIP", theme.success),
+                            BlockQuoteKind::Important => ("◆ IMPORTANT", theme.secondary),
+                            BlockQuoteKind::Warning => ("▲ WARNING", theme.warning),
+                            BlockQuoteKind::Caution => ("✖ CAUTION", theme.danger),
+                        };
+                        quote_bar_color = color;
+                        quote_check_callout = false;
+                        lines.push(Line::from(vec![
+                            Span::styled("▎ ", Style::default().fg(color)),
+                            Span::styled(
+                                label.to_string(),
+                                Style::default()
+                                    .fg(color)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ]));
+                    } else {
+                        quote_bar_color = theme.secondary;
+                        quote_check_callout = true;
+                    }
                     style_stack.push(
                         Style::default()
                             .fg(theme.muted)
@@ -214,26 +274,35 @@ impl MarkdownRenderer {
                     );
                 }
                 Event::End(TagEnd::BlockQuote(_)) => {
+                    if quote_check_callout {
+                        if let Some(color) = rewrite_obsidian_callout(&mut current_spans, theme) {
+                            quote_bar_color = color;
+                        }
+                    }
                     flush_line(
                         &mut lines,
                         &mut current_spans,
                         &mut pending_links,
                         &mut links,
                         in_blockquote,
+                        quote_bar_color,
                     );
                     in_blockquote = false;
+                    quote_bar_color = theme.secondary;
+                    quote_check_callout = false;
                     style_stack.pop();
                     lines.push(Line::default());
                 }
-                Event::Start(Tag::List(_)) => {
+                Event::Start(Tag::List(start_num)) => {
                     flush_line(
                         &mut lines,
                         &mut current_spans,
                         &mut pending_links,
                         &mut links,
                         in_blockquote,
+                        quote_bar_color,
                     );
-                    list_depth += 1;
+                    list_stack.push(start_num);
                 }
                 Event::End(TagEnd::List(_)) => {
                     flush_line(
@@ -242,9 +311,10 @@ impl MarkdownRenderer {
                         &mut pending_links,
                         &mut links,
                         in_blockquote,
+                        quote_bar_color,
                     );
-                    list_depth = list_depth.saturating_sub(1);
-                    if list_depth == 0 {
+                    list_stack.pop();
+                    if list_stack.is_empty() {
                         lines.push(Line::default());
                     }
                 }
@@ -255,12 +325,26 @@ impl MarkdownRenderer {
                         &mut pending_links,
                         &mut links,
                         in_blockquote,
+                        quote_bar_color,
                     );
-                    let indent = "  ".repeat(list_depth.saturating_sub(1));
-                    current_spans.push(Span::styled(
-                        format!("{indent}• "),
-                        Style::default().fg(theme.accent),
-                    ));
+                    let depth = list_stack.len().saturating_sub(1);
+                    let indent = "  ".repeat(depth);
+                    let bullet = match list_stack.last_mut() {
+                        Some(Some(num)) => {
+                            let cur = *num;
+                            *num = cur.saturating_add(1);
+                            format!("{indent}{cur}. ")
+                        }
+                        _ => {
+                            let sym = match depth {
+                                0 => "•",
+                                1 => "◦",
+                                _ => "▪",
+                            };
+                            format!("{indent}{sym} ")
+                        }
+                    };
+                    current_spans.push(Span::styled(bullet, Style::default().fg(theme.accent)));
                 }
                 Event::End(TagEnd::Item) => {
                     flush_line(
@@ -269,6 +353,7 @@ impl MarkdownRenderer {
                         &mut pending_links,
                         &mut links,
                         in_blockquote,
+                        quote_bar_color,
                     );
                 }
                 Event::Start(Tag::Emphasis) => {
@@ -285,6 +370,15 @@ impl MarkdownRenderer {
                     style_stack.push(cur);
                 }
                 Event::End(TagEnd::Strong) => {
+                    style_stack.pop();
+                }
+                Event::Start(Tag::Strikethrough) => {
+                    let cur = current_style(&style_stack, theme)
+                        .fg(theme.muted)
+                        .add_modifier(Modifier::CROSSED_OUT);
+                    style_stack.push(cur);
+                }
+                Event::End(TagEnd::Strikethrough) => {
                     style_stack.pop();
                 }
                 Event::Start(Tag::Link { dest_url, .. }) => {
@@ -311,6 +405,33 @@ impl MarkdownRenderer {
                         active_link_label.clear();
                     }
                 }
+                Event::Start(Tag::Image { dest_url, .. }) => {
+                    active_image_src = Some(dest_url.into_string());
+                    active_image_alt.clear();
+                }
+                Event::End(TagEnd::Image) => {
+                    if let Some(src) = active_image_src.take() {
+                        let alt = active_image_alt.trim().to_string();
+                        active_image_alt.clear();
+                        flush_line(
+                            &mut lines,
+                            &mut current_spans,
+                            &mut pending_links,
+                            &mut links,
+                            in_blockquote,
+                            quote_bar_color,
+                        );
+                        push_image_block(
+                            &mut lines,
+                            &mut images,
+                            src,
+                            alt,
+                            theme,
+                            max_width,
+                            inline_images,
+                        );
+                    }
+                }
                 Event::Start(Tag::CodeBlock(kind)) => {
                     flush_line(
                         &mut lines,
@@ -318,6 +439,7 @@ impl MarkdownRenderer {
                         &mut pending_links,
                         &mut links,
                         in_blockquote,
+                        quote_bar_color,
                     );
                     in_code_block = true;
                     code_buffer.clear();
@@ -363,38 +485,40 @@ impl MarkdownRenderer {
                         &mut pending_links,
                         &mut links,
                         in_blockquote,
+                        quote_bar_color,
                     );
+                    table_header.clear();
+                    table_rows.clear();
                 }
                 Event::End(TagEnd::Table) => {
+                    push_aligned_table(&mut lines, &table_header, &table_rows, theme, max_width);
+                    table_header.clear();
+                    table_rows.clear();
                     lines.push(Line::default());
                 }
-                Event::Start(Tag::TableHead) | Event::Start(Tag::TableRow) => {
+                Event::Start(Tag::TableHead) => {
+                    in_table_head = true;
                     in_table_row = true;
                     table_cells.clear();
                 }
                 Event::End(TagEnd::TableHead) => {
+                    in_table_head = false;
                     in_table_row = false;
-                    let joined = table_cells.join(" │ ");
-                    lines.push(Line::from(Span::styled(
-                        format!("│ {joined} │"),
-                        Style::default()
-                            .fg(theme.accent)
-                            .add_modifier(Modifier::BOLD),
-                    )));
-                    lines.push(Line::from(Span::styled(
-                        "─".repeat((joined.len() + 4).min(max_width)),
-                        Style::default().fg(theme.border),
-                    )));
+                    table_header = std::mem::take(&mut table_cells);
+                }
+                Event::Start(Tag::TableRow) => {
+                    in_table_row = true;
                     table_cells.clear();
                 }
                 Event::End(TagEnd::TableRow) => {
                     in_table_row = false;
-                    let joined = table_cells.join(" │ ");
-                    lines.push(Line::from(Span::styled(
-                        format!("│ {joined} │"),
-                        Style::default().fg(theme.text),
-                    )));
-                    table_cells.clear();
+                    if !table_cells.is_empty() {
+                        if in_table_head {
+                            table_header = std::mem::take(&mut table_cells);
+                        } else {
+                            table_rows.push(std::mem::take(&mut table_cells));
+                        }
+                    }
                 }
                 Event::Start(Tag::TableCell) => {
                     in_table_cell = true;
@@ -406,20 +530,26 @@ impl MarkdownRenderer {
                     cell_buf.clear();
                 }
                 Event::Code(inline) => {
-                    if heading_level.is_some() {
-                        heading_buf.push_str(&inline);
-                    }
-                    if in_table_cell {
-                        cell_buf.push_str(&inline);
+                    if active_image_src.is_some() {
+                        active_image_alt.push_str(&inline);
                     } else {
-                        current_spans.push(Span::styled(
-                            format!(" {inline} "),
-                            Style::default().fg(theme.inline_code_fg).bg(theme.code_bg),
-                        ));
+                        if heading_level.is_some() {
+                            heading_buf.push_str(&inline);
+                        }
+                        if in_table_cell {
+                            cell_buf.push_str(&inline);
+                        } else {
+                            current_spans.push(Span::styled(
+                                format!(" {inline} "),
+                                Style::default().fg(theme.inline_code_fg).bg(theme.code_bg),
+                            ));
+                        }
                     }
                 }
                 Event::Text(text) => {
-                    if in_code_block {
+                    if active_image_src.is_some() {
+                        active_image_alt.push_str(&text);
+                    } else if in_code_block {
                         code_buffer.push_str(&text);
                     } else if in_table_cell && in_table_row {
                         cell_buf.push_str(&text);
@@ -428,6 +558,7 @@ impl MarkdownRenderer {
                         if heading_level.is_some() {
                             heading_buf.push_str(&text_str);
                         }
+
                         if active_link_url.is_some() {
                             active_link_label.push_str(&text_str);
                         } else {
@@ -455,7 +586,28 @@ impl MarkdownRenderer {
                             &mut pending_links,
                             &mut links,
                             in_blockquote,
+                            quote_bar_color,
                         );
+                    } else if lower.contains("<img") {
+                        for (src, alt) in extract_html_images(&raw_html) {
+                            flush_line(
+                                &mut lines,
+                                &mut current_spans,
+                                &mut pending_links,
+                                &mut links,
+                                in_blockquote,
+                                quote_bar_color,
+                            );
+                            push_image_block(
+                                &mut lines,
+                                &mut images,
+                                src,
+                                alt,
+                                theme,
+                                max_width,
+                                inline_images,
+                            );
+                        }
                     } else {
                         let stripped = strip_simple_html_tags(&raw_html);
                         let clean = stripped.trim();
@@ -467,6 +619,7 @@ impl MarkdownRenderer {
                                     &mut pending_links,
                                     &mut links,
                                     in_blockquote,
+                                    quote_bar_color,
                                 );
                                 headings.push(RenderedHeading {
                                     line: lines.len(),
@@ -489,6 +642,8 @@ impl MarkdownRenderer {
                 Event::SoftBreak => {
                     if in_table_cell {
                         cell_buf.push(' ');
+                    } else if active_image_src.is_some() {
+                        active_image_alt.push(' ');
                     } else {
                         current_spans.push(Span::raw(" "));
                     }
@@ -500,6 +655,7 @@ impl MarkdownRenderer {
                         &mut pending_links,
                         &mut links,
                         in_blockquote,
+                        quote_bar_color,
                     );
                 }
                 Event::Rule => {
@@ -509,6 +665,7 @@ impl MarkdownRenderer {
                         &mut pending_links,
                         &mut links,
                         in_blockquote,
+                        quote_bar_color,
                     );
                     lines.push(Line::from(Span::styled(
                         "─".repeat(max_width.min(60)),
@@ -518,9 +675,16 @@ impl MarkdownRenderer {
                 }
                 Event::TaskListMarker(checked) => {
                     let marker = if checked { "[x] " } else { "[ ] " };
+                    let color = if checked { theme.success } else { theme.muted };
                     current_spans.push(Span::styled(
                         marker.to_string(),
-                        Style::default().fg(theme.success),
+                        Style::default().fg(color),
+                    ));
+                }
+                Event::FootnoteReference(label) => {
+                    current_spans.push(Span::styled(
+                        format!("[^{label}]"),
+                        Style::default().fg(theme.secondary),
                     ));
                 }
                 _ => {}
@@ -533,6 +697,7 @@ impl MarkdownRenderer {
             &mut pending_links,
             &mut links,
             in_blockquote,
+            quote_bar_color,
         );
 
         let mut find_matches = Vec::new();
@@ -554,6 +719,7 @@ impl MarkdownRenderer {
             links,
             code_blocks,
             headings,
+            images,
             find_matches,
         }
     }
@@ -578,9 +744,12 @@ impl MarkdownRenderer {
             Span::styled("  click or `y` to copy", theme.muted_style()),
         ]));
 
+        let resolved_token = normalize_syntax_token(label);
         let syntax = self
             .syntax_set
-            .find_syntax_by_token(label)
+            .find_syntax_by_token(resolved_token)
+            .or_else(|| self.syntax_set.find_syntax_by_extension(resolved_token))
+            .or_else(|| self.syntax_set.find_syntax_by_token(label))
             .or_else(|| self.syntax_set.find_syntax_by_extension(label))
             .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text());
 
@@ -659,6 +828,304 @@ impl Default for MarkdownRenderer {
     }
 }
 
+/// Emit an inline image slot (or compact badge when `inline_images` is disabled) and record its
+/// visual line span so `render_reader` can draw terminal pixel graphics cleanly over the slot.
+fn push_image_block(
+    lines: &mut Vec<Line<'static>>,
+    images: &mut Vec<RenderedImage>,
+    src: String,
+    alt: String,
+    theme: &ThemePalette,
+    max_width: usize,
+    inline_images: bool,
+) {
+    let trimmed_src = src.trim().to_string();
+    if trimmed_src.is_empty() {
+        return;
+    }
+
+    let display_label = if !alt.is_empty() {
+        alt.clone()
+    } else {
+        trimmed_src
+            .rsplit('/')
+            .next()
+            .unwrap_or(&trimmed_src)
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(&trimmed_src)
+            .to_string()
+    };
+    let short_label: String = display_label.chars().take(max_width.saturating_sub(26).max(16)).collect();
+
+    let start_line = lines.len();
+    if inline_images {
+        lines.push(Line::from(vec![
+            Span::styled("╭─ 🖼 ", Style::default().fg(theme.accent)),
+            Span::styled(
+                short_label,
+                Style::default()
+                    .fg(theme.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  click or `i` to zoom", theme.muted_style()),
+        ]));
+
+        let image_start_line = lines.len();
+        for _ in 0..INLINE_IMAGE_ROWS {
+            lines.push(Line::default());
+        }
+
+        let bar_len = max_width.saturating_sub(1).min(48);
+        lines.push(Line::from(Span::styled(
+            format!("╰{}", "─".repeat(bar_len)),
+            Style::default().fg(theme.border),
+        )));
+        let end_line = lines.len().saturating_sub(1);
+        lines.push(Line::default());
+
+        images.push(RenderedImage {
+            start_line,
+            image_start_line,
+            image_height: INLINE_IMAGE_ROWS,
+            end_line,
+            alt,
+            src: trimmed_src,
+        });
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("[🖼 ", Style::default().fg(theme.accent)),
+            Span::styled(
+                short_label,
+                Style::default()
+                    .fg(theme.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" — click or `i` to view]", theme.muted_style()),
+        ]));
+        let end_line = start_line;
+        lines.push(Line::default());
+
+        images.push(RenderedImage {
+            start_line,
+            image_start_line: start_line,
+            image_height: 0,
+            end_line,
+            alt,
+            src: trimmed_src,
+        });
+    }
+}
+
+/// Render a column-aligned Unicode table fitted cleanly within `max_width`.
+fn push_aligned_table(
+    lines: &mut Vec<Line<'static>>,
+    header: &[String],
+    rows: &[Vec<String>],
+    theme: &ThemePalette,
+    max_width: usize,
+) {
+    let col_count = header
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    if col_count == 0 {
+        return;
+    }
+
+    let mut widths = vec![1usize; col_count];
+    for (i, cell) in header.iter().enumerate() {
+        widths[i] = widths[i].max(cell.chars().count());
+    }
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i < col_count {
+                widths[i] = widths[i].max(cell.chars().count());
+            }
+        }
+    }
+
+    // Budget available inside `│ col1 │ col2 │` (3 chars per col + 1 trailing border)
+    let overhead = col_count * 3 + 1;
+    let avail = max_width.saturating_sub(overhead).max(col_count * 4);
+    let total_w: usize = widths.iter().sum();
+    if total_w > avail {
+        let min_col = 4usize;
+        for w in &mut widths {
+            let scaled = (*w * avail) / total_w.max(1);
+            *w = scaled.max(min_col);
+        }
+    }
+
+    let make_border = |left: &str, mid: &str, right: &str| -> Line<'static> {
+        let mut s = String::from(left);
+        for (idx, &w) in widths.iter().enumerate() {
+            s.push_str(&"─".repeat(w + 2));
+            if idx + 1 < col_count {
+                s.push_str(mid);
+            }
+        }
+        s.push_str(right);
+        Line::from(Span::styled(s, Style::default().fg(theme.border)))
+    };
+
+    let format_row = |cells: &[String], cell_style: Style| -> Line<'static> {
+        let mut spans = vec![Span::styled("│", Style::default().fg(theme.border))];
+        for (idx, &w) in widths.iter().enumerate() {
+            let raw = cells.get(idx).map(String::as_str).unwrap_or("");
+            let cell_txt = fit_cell(raw, w);
+            spans.push(Span::styled(format!(" {cell_txt} "), cell_style));
+            spans.push(Span::styled("│", Style::default().fg(theme.border)));
+        }
+        Line::from(spans)
+    };
+
+    lines.push(make_border("┌", "┬", "┐"));
+    if !header.is_empty() {
+        lines.push(format_row(
+            header,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        lines.push(make_border("├", "┼", "┤"));
+    }
+    for row in rows {
+        lines.push(format_row(row, Style::default().fg(theme.text)));
+    }
+    lines.push(make_border("└", "┴", "┘"));
+}
+
+fn fit_cell(text: &str, width: usize) -> String {
+    let char_len = text.chars().count();
+    if char_len <= width {
+        let pad = width - char_len;
+        format!("{text}{}", " ".repeat(pad))
+    } else if width > 1 {
+        let truncated: String = text.chars().take(width - 1).collect();
+        format!("{truncated}…")
+    } else {
+        text.chars().take(width).collect()
+    }
+}
+
+/// Detect Obsidian-style single-line callouts (e.g. `> [!WARNING] text`) even when
+/// `pulldown-cmark` splits `[`, `!WARNING`, `]` across multiple `Text` events.
+fn rewrite_obsidian_callout(spans: &mut Vec<Span<'static>>, theme: &ThemePalette) -> Option<Color> {
+    let combined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+    let trimmed = combined.trim_start();
+    let specs: &[(&str, &str, Color)] = &[
+        ("[!NOTE]", "ℹ NOTE", theme.accent),
+        ("[!TIP]", "✦ TIP", theme.success),
+        ("[!IMPORTANT]", "◆ IMPORTANT", theme.secondary),
+        ("[!WARNING]", "▲ WARNING", theme.warning),
+        ("[!CAUTION]", "✖ CAUTION", theme.danger),
+    ];
+    let upper = trimmed.to_ascii_uppercase();
+    for &(tag, label, color) in specs {
+        if upper.starts_with(tag) {
+            let rest = trimmed[tag.len()..].trim_start().to_string();
+            let base_style = spans
+                .last()
+                .map(|s| s.style)
+                .unwrap_or_else(|| Style::default().fg(theme.muted));
+            spans.clear();
+            spans.push(Span::styled(
+                label.to_string(),
+                Style::default()
+                    .fg(color)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            if !rest.is_empty() {
+                spans.push(Span::styled(format!(" {rest}"), base_style));
+            }
+            return Some(color);
+        }
+    }
+    None
+}
+
+/// Map common Markdown fenced language identifiers to tokens recognized by `syntect`'s default set.
+fn normalize_syntax_token(lang: &str) -> &str {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "sh" | "zsh" | "shell" | "console" | "shellsession" | "bash" => "sh",
+        "py" | "python" | "python3" => "py",
+        "js" | "javascript" | "jsx" | "mjs" | "cjs" => "js",
+        "ts" | "typescript" | "tsx" => "js",
+        "rs" | "rust" => "rs",
+        "rb" | "ruby" => "rb",
+        "yml" | "yaml" => "yaml",
+        "ps1" | "powershell" | "pwsh" | "ps" => "sh",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" | "c++" => "cpp",
+        "cs" | "csharp" | "c#" => "cs",
+        "go" | "golang" => "go",
+        "java" | "kotlin" | "kt" => "java",
+        "php" => "php",
+        "sql" | "mysql" | "postgres" | "postgresql" | "sqlite" | "tsql" => "sql",
+        "json" | "jsonc" => "json",
+        "xml" | "svg" | "plist" => "xml",
+        "html" | "htm" => "html",
+        "css" | "scss" | "less" => "css",
+        "md" | "markdown" => "md",
+        "diff" | "patch" => "diff",
+        "makefile" | "make" | "mk" => "Makefile",
+        "dockerfile" | "docker" => "sh",
+        "toml" | "ini" | "conf" | "cfg" | "env" => "yaml",
+        "http" | "https" => "yaml",
+        "pl" | "perl" => "pl",
+        "lua" => "lua",
+        "r" => "r",
+        _ => lang,
+    }
+}
+
+/// Extract `(src, alt)` pairs from raw HTML `<img ...>` tags.
+fn extract_html_images(raw_html: &str) -> Vec<(String, String)> {
+    let mut results = Vec::new();
+    let lower = raw_html.to_ascii_lowercase();
+    let mut search_from = 0usize;
+
+    while let Some(rel_start) = lower[search_from..].find("<img") {
+        let start = search_from + rel_start;
+        let Some(rel_end) = lower[start..].find('>') else {
+            break;
+        };
+        let end = start + rel_end + 1;
+        let tag = &raw_html[start..end];
+        if let Some(src) = extract_html_attr(tag, "src") {
+            let alt = extract_html_attr(tag, "alt").unwrap_or_default();
+            results.push((src, alt));
+        }
+        search_from = end;
+    }
+
+    results
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let pos = lower.find(&needle)?;
+    let rest = tag[pos + needle.len()..].trim_start();
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        Some(quoted[..end].trim().to_string())
+    } else if let Some(quoted) = rest.strip_prefix('\'') {
+        let end = quoted.find('\'')?;
+        Some(quoted[..end].trim().to_string())
+    } else {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .unwrap_or(rest.len());
+        let val = rest[..end].trim();
+        if val.is_empty() {
+            None
+        } else {
+            Some(val.to_string())
+        }
+    }
+}
+
 /// Deterministically word-wrap styled spans to `max_width` so rendered visual line indices
 /// match mouse coordinates 1:1.
 fn wrap_spans(
@@ -691,7 +1158,6 @@ fn wrap_spans(
             continue;
         }
 
-        // Split preserving whitespace tokens for clean word boundaries
         let mut start = 0usize;
         let bytes = text.as_bytes();
         while start < text.len() {
@@ -716,7 +1182,6 @@ fn wrap_spans(
             }
 
             if chunk_w > limit {
-                // Hard-break ultra-long tokens (like URLs) across visual lines
                 let mut part = String::new();
                 for ch in chunk.chars() {
                     if cur_w >= limit && !part.is_empty() {
@@ -790,7 +1255,6 @@ fn highlight_line_matches(line: &mut Line<'static>, needle: &str, highlight: Sty
             continue;
         }
         matched = true;
-        // Safe byte-offset highlighting when ASCII-lowercasing preserves length
         if lower.len() == text.len() {
             let mut pos = 0usize;
             while let Some(rel) = lower[pos..].find(needle) {
@@ -843,5 +1307,62 @@ fn heading_to_u8(level: HeadingLevel) -> u8 {
         HeadingLevel::H4 => 4,
         HeadingLevel::H5 => 5,
         HeadingLevel::H6 => 6,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::theme::ThemeKind;
+
+    #[test]
+    fn renders_markdown_and_html_images_tables_and_ordered_lists() {
+        let renderer = MarkdownRenderer::new();
+        let theme = ThemeKind::TokyoNight.palette();
+        let md = r#"# Diagram Guide
+
+1. First step
+2. Second step with ~~deprecated~~ text
+
+> [!WARNING] Watch out for Kerberos clock skew.
+
+![Kerberos Flow](https://example.com/kerberos.png)
+
+<img src="./local.png" alt="Local Diagram" />
+
+| Tool | Protocol |
+| --- | --- |
+| impacket | SMB |
+
+```bash
+echo "hello"
+```
+"#;
+        let doc = renderer.render_with_meta(md, &theme, 80, None, true);
+        assert_eq!(doc.images.len(), 2);
+        assert_eq!(doc.images[0].src, "https://example.com/kerberos.png");
+        assert_eq!(doc.images[0].alt, "Kerberos Flow");
+        assert_eq!(doc.images[0].image_height, INLINE_IMAGE_ROWS);
+        assert_eq!(doc.images[1].src, "./local.png");
+        assert_eq!(doc.images[1].alt, "Local Diagram");
+        assert_eq!(doc.code_blocks.len(), 1);
+
+        let full_text: String = doc
+            .text
+            .lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(full_text.contains("1. First step"));
+        assert!(full_text.contains("2. Second step"));
+        assert!(full_text.contains("▲ WARNING"));
+        assert!(full_text.contains("┌"));
+        assert!(full_text.contains("impacket"));
     }
 }

@@ -8,3 +8,4 @@ pub mod models;
 pub mod normalizer;
 pub mod search;
 pub mod sync;
+pub mod updater;

@@ -112,6 +112,25 @@ pub enum Commands {
     /// Verify environment, config files, git, clipboard tools, and database health.
     Doctor,
 
+    /// Check for or install the latest chtsht release in-place (no repo re-clone required).
+    Update {
+        /// Check whether a newer release is available without installing it.
+        #[arg(long)]
+        check: bool,
+
+        /// Reinstall even if already on the latest version.
+        #[arg(long)]
+        force: bool,
+
+        /// Install a specific release tag (e.g. v1.2.0) instead of latest.
+        #[arg(long)]
+        version: Option<String>,
+
+        /// Build and install directly from GitHub via `cargo install --git` (no repo clone needed).
+        #[arg(long)]
+        from_source: bool,
+    },
+
     /// Database maintenance operations (FTS5 optimize + VACUUM).
     Db {
         #[command(subcommand)]

@@ -17,9 +17,33 @@ A fast, calm, offline-first CLI & TUI cybersecurity knowledge engine, technique 
   - **4 eye-friendly CLI themes (`T`)**: Tokyo Night, Catppuccin Mocha, Gruvbox Dark, Nord.
   - **Full mouse controls**: click any code block to copy with variable substitution, click any reference (`↗`) to open in browser (right-click to fetch inside `chtsht`), click chips/topics/results/outline/bookmarks, hover-aware scrolling.
   - **In-document search (`Ctrl+F`, `n`/`N`)**, **Document Outline (`t`)**, **Bookmarks (`b`/`B`)**, and **Built-in Help (`?`)**.
+  - **Full CommonMark + GFM + Inline Images**: syntax-highlighted code blocks (`syntect`), column-aligned Unicode tables, ordered & nested lists, strikethrough, task lists, GitHub/Obsidian callouts (`> [!NOTE]`, `> [!WARNING]`, …), plus **inline terminal image rendering** (`ratatui-image` auto-detecting Kitty, Ghostty, WezTerm, iTerm2, Sixel, or Halfblocks) with a full-resolution **Image Lightbox (`i`)** and offline disk caching.
+  - **Self-Updating (`chtsht update`)**: in-place SHA-256 verified upgrades from GitHub Releases (no re-cloning required) with automatic built-in source merging and silent 24h update badge in the TUI.
 - **Fast Deep Git Sync:** Full deep blobless clones (`--filter=blob:none`, skipping binary/media bloat) + 54-byte Git Protocol v2 `ls-refs HEAD` pre-check so up-to-date repos spawn zero `git` processes.
 
-## Installation
+## Installation & Updating
+
+### Quick Install / Upgrade (No Clone or Rust Required)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/0xEleven/chtsht/main/install.sh | sh
+```
+
+Once installed, upgrade anytime in-place without re-cloning:
+
+```bash
+chtsht update              # Download & verify latest GitHub Release binary
+chtsht update --check      # Check if a newer release is available
+chtsht update --from-source # Rebuild latest directly via cargo (no clone needed)
+```
+
+### Install via Cargo
+
+```bash
+cargo install --git https://github.com/0xEleven/chtsht.git --locked
+```
+
+### Build from Source
 
 ```bash
 git clone https://github.com/0xEleven/chtsht.git
@@ -27,6 +51,12 @@ cd chtsht
 cargo build --release
 install -m 755 target/release/chtsht ~/.local/bin/chtsht
 ```
+
+### Sharp Terminal Images Note
+
+`chtsht` automatically renders Markdown & HTML images inline using the highest-resolution protocol your terminal supports:
+- **Full native pixel clarity:** Kitty, Ghostty, WezTerm, iTerm2, Foot, Konsole (inside `tmux`, enable `set -g allow-passthrough on`).
+- **Universal fallback:** Unicode halfblocks on other terminals, plus press **`i`** (or click any image) to zoom and **`o`** to open in your system image viewer. Press **`I`** to toggle inline previews on/off.
 
 ## Quick Start
 
@@ -51,7 +81,8 @@ chtsht search "cat:ctf-writeups year:2024 type:pwn heap"
 chtsht search --web "wiki kerberos"
 chtsht show "kerberoast"
 
-# Diagnostics & database maintenance
+# Diagnostics, self-update & database maintenance
+chtsht update
 chtsht sources list
 chtsht sources merge-defaults
 chtsht doctor
@@ -68,6 +99,7 @@ chtsht db optimize
 | `Ctrl+F`, `n` / `N` | Search inside active document (next / previous match) |
 | `t` | Open Document Outline (jump to heading) |
 | `y` / **Click code block** | Copy command with `vars.toml` & `{{arg\|default}}` filled |
+| `i` / **Click image** | Open full-resolution Image Lightbox (`I` toggles inline images) |
 | `o` / **Click link (`↗`)** | Open reference in browser (**Right-click** fetches in-app) |
 | `b` / `B` | Toggle bookmark / Open Bookmarks |
 | `v` | Edit runtime variables (`HOST`, `LHOST`, `USER`, `DOMAIN`, …) |
