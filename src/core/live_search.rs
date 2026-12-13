@@ -108,17 +108,11 @@ pub async fn live_web_search(
     }
 
     let oxdf_limit = (limit / 2).clamp(4, 8);
-    let (tavily_res, reddit_direct_res, social_tavily_res, oxdf_res, wiki_res, google_res, ddg_res, gh_res) =
+    let (tavily_res, reddit_res, x_res, oxdf_res, wiki_res, google_res, ddg_res, gh_res) =
         tokio::join!(
             search_tavily(client, trimmed, limit.min(8)),
-            search_reddit_json(client, trimmed, None, limit.min(5)),
-            search_tavily_domains(
-                client,
-                trimmed,
-                &["reddit.com", "x.com", "twitter.com"],
-                "Social",
-                limit.min(6),
-            ),
+            search_reddit(client, trimmed, None, limit.min(5)),
+            search_x(client, trimmed, limit.min(5)),
             search_0xdf(client, trimmed, oxdf_limit),
             search_wikipedia(client, trimmed, limit.min(6)),
             search_google(client, trimmed, limit.min(6)),
@@ -133,28 +127,20 @@ pub async fn live_web_search(
             Vec::new()
         }
     };
-    let mut reddit_items = match reddit_direct_res {
+    let reddit_items = match reddit_res {
         Ok(items) => items,
         Err(err) => {
-            debug!(error = %err, "Reddit JSON live search failed");
+            debug!(error = %err, "Reddit live search failed");
             Vec::new()
         }
     };
-    let mut x_items = Vec::new();
-    match social_tavily_res {
-        Ok(items) => {
-            for item in items {
-                match item.source.as_str() {
-                    "X" => x_items.push(item),
-                    "Reddit" => reddit_items.push(item),
-                    _ => {}
-                }
-            }
-        }
+    let x_items = match x_res {
+        Ok(items) => items,
         Err(err) => {
-            debug!(error = %err, "Tavily social (Reddit/X) live search failed");
+            debug!(error = %err, "X live search failed");
+            Vec::new()
         }
-    }
+    };
     let oxdf_items = match oxdf_res {
         Ok(items) => items,
         Err(err) => {
@@ -329,7 +315,29 @@ fn fuse_live_results_rrf(
         .collect();
 
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-    ranked.into_iter().take(limit).map(|(_, r)| r).collect()
+
+    // Enforce source diversity (max 2 per source in the first pass, then fill remaining slots)
+    // so Tavily, Reddit, X, 0xdf, Wikipedia & GitHub all stay visible in the Web Live pane.
+    let mut per_source: HashMap<String, usize> = HashMap::new();
+    let mut selected: Vec<LiveSearchResult> = Vec::with_capacity(limit);
+    let mut overflow: Vec<LiveSearchResult> = Vec::new();
+
+    for (_, item) in ranked {
+        let count = per_source.entry(item.source.clone()).or_insert(0);
+        if *count < 2 && selected.len() < limit {
+            *count += 1;
+            selected.push(item);
+        } else {
+            overflow.push(item);
+        }
+    }
+    for item in overflow {
+        if selected.len() >= limit {
+            break;
+        }
+        selected.push(item);
+    }
+    selected
 }
 
 #[derive(Debug, Serialize)]
@@ -510,7 +518,8 @@ struct RedditPostData {
     num_comments: i64,
 }
 
-/// Search Reddit via direct JSON API first, falling back to Tavily (`reddit.com`) if rate-limited.
+/// Search Reddit via direct JSON API first, falling back to Google News RSS `site:reddit.com`
+/// (fast, CAPTCHA-free, zero API key) when Reddit blocks unauthenticated JSON requests.
 async fn search_reddit(
     client: &Client,
     query: &str,
@@ -524,9 +533,16 @@ async fn search_reddit(
     }
     let scoped_query = match subreddit {
         Some(sub) => format!("site:reddit.com/r/{sub} {query}"),
-        None => query.to_string(),
+        None => format!("site:reddit.com {query}"),
     };
-    search_tavily_domains(client, &scoped_query, &["reddit.com"], "Reddit", limit).await
+    let mut items = search_google_news_rss(client, &scoped_query, limit).await?;
+    for item in &mut items {
+        item.source = "Reddit".to_string();
+        if let Some(clean_title) = item.title.strip_suffix(" - Reddit") {
+            item.title = clean_title.trim().to_string();
+        }
+    }
+    Ok(items)
 }
 
 async fn search_reddit_json(
