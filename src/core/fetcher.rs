@@ -10,16 +10,19 @@ use std::path::PathBuf;
 use std::time::Duration;
 use url::Url;
 
-const USER_AGENT: &str = "chtsht/1.0 (+https://github.com/chtsht)";
+const USER_AGENT: &str = "chtsht/1.1 (+https://github.com/0xEleven/chtsht)";
 /// Maximum response body accepted when fetching web pages (5 MiB) to guard against OOM/DoS.
 const MAX_FETCH_BYTES: usize = 5 * 1024 * 1024;
 
-/// Build a pure-Rust TLS HTTP client with gzip/brotli support and sensible timeouts.
+/// Build a pure-Rust TLS HTTP client with HTTP/2 connection pooling, TCP_NODELAY, and gzip/brotli.
 pub fn build_http_client() -> Result<Client> {
     let client = Client::builder()
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(20))
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(8))
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(12)
+        .pool_idle_timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()?;
     Ok(client)

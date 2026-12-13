@@ -642,14 +642,14 @@ fn render_reader(
             let drawn = mgr.render_inline(
                 frame,
                 rect,
-                &img.src,
+                &img.cache_key,
                 clip_top,
                 img.image_height,
                 clip_bottom,
             );
 
             if !drawn && clip_top == 0 && vis_h >= 1 {
-                let status = mgr.status_text(&img.src);
+                let status = mgr.status_text(&img.cache_key);
                 let hint = format!("│ [{status}]  {}", img.src);
                 frame.render_widget(
                     Paragraph::new(hint).style(theme.muted_style()),

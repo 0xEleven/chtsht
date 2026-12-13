@@ -944,7 +944,7 @@ fn render_image_viewer_modal(
         } else {
             img.src.rsplit('/').next().unwrap_or(&img.src)
         };
-        let status = mgr.status_text(&img.src);
+        let status = mgr.status_text(&img.cache_key);
         (
             format!(
                 " 🖼 Image {}/{} · {} ({}) ",
@@ -954,7 +954,7 @@ fn render_image_viewer_modal(
                 proto_label
             ),
             format!(" {}  ·  {} ", img.src, status),
-            Some(img.src.clone()),
+            Some(img.cache_key.clone()),
         )
     } else {
         (

@@ -10,17 +10,21 @@ use crate::core::indexer::{
 use crate::core::live_search::live_web_search;
 use crate::core::models::{Document, FetchedPage, LiveSearchResult, SearchHit, SyncEvent};
 use crate::core::search::search_documents;
-use crate::core::sync::sync_repos;
+use crate::core::sync::{read_local_head_sha, sync_repos};
 use crate::core::updater::check_for_update_cached;
 use crate::error::Result;
-use crate::tui::images::{load_image_async, resolve_image_source, ImageManager, ResolvedImageSource};
+use crate::tui::images::{
+    encode_protocol_blocking, extract_source_url_from_markdown, load_and_prepare_image_async,
+    resolve_image_source, EncodedProtocolResult, ImageContext, ImageManager, PreparedImage,
+    ResolvedImageSource, MAX_CONCURRENT_IMAGE_JOBS,
+};
 use crate::tui::layout::draw;
 use crate::tui::modals::{ActiveModal, VarEditState};
 use crate::tui::renderer::{
     MarkdownRenderer, RenderedCodeBlock, RenderedHeading, RenderedImage, RenderedLink,
+    INLINE_IMAGE_ROWS,
 };
 use crate::tui::theme::{ThemeKind, ThemePalette};
-use image::DynamicImage;
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -37,11 +41,12 @@ use ratatui::widgets::ListState;
 use ratatui::Terminal;
 use reqwest::Client;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 const CHANNEL_CAPACITY: usize = 128;
 /// Skip automatic startup background sync if last sync was within 6 hours.
@@ -186,8 +191,9 @@ pub enum AppMessage {
     SilentSyncFinished(String),
     ImageLoaded {
         key: String,
-        result: std::result::Result<Arc<DynamicImage>, String>,
+        result: std::result::Result<PreparedImage, Option<String>>,
     },
+    ImageEncoded(EncodedProtocolResult),
     UpdateAvailable(String),
 }
 
@@ -235,6 +241,9 @@ pub struct AppState {
     pub rendered_headings: Vec<RenderedHeading>,
     pub rendered_images: Vec<RenderedImage>,
     pub image_manager: RefCell<ImageManager>,
+    pub repo_urls: HashMap<String, String>,
+    pub image_sem: Arc<Semaphore>,
+    pub doc_generation: Arc<AtomicU64>,
     pub last_reader_width: usize,
     pub reader_scroll: u16,
     pub reader_fullscreen: bool,
@@ -307,6 +316,15 @@ pub async fn run_tui(
     let http_client = build_http_client()?;
     let renderer = MarkdownRenderer::new();
     let vars = paths.load_vars().unwrap_or_default();
+    let repo_urls: HashMap<String, String> = paths
+        .load_repos()
+        .map(|m| {
+            m.repos
+                .into_iter()
+                .map(|r| (r.name.to_ascii_lowercase(), r.url))
+                .collect()
+        })
+        .unwrap_or_default();
     let theme = ThemeKind::from_id(&paths.load_theme_id()).palette();
 
     let init_width = terminal.size().map(|s| s.width as usize).unwrap_or(90);
@@ -374,6 +392,9 @@ pub async fn run_tui(
         rendered_headings: welcome_rendered.headings,
         rendered_images: welcome_rendered.images,
         image_manager: RefCell::new(image_manager),
+        repo_urls,
+        image_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_JOBS)),
+        doc_generation: Arc::new(AtomicU64::new(1)),
         last_reader_width: reader_wrap_w,
         reader_scroll: 0,
         reader_fullscreen: false,
@@ -406,6 +427,8 @@ pub async fn run_tui(
     loop {
         terminal.draw(|frame| draw(frame, &app))?;
         app.sync_reader_wrap_width();
+        app.prefetch_visible_images();
+        app.drain_pending_image_encodes();
 
         if app.should_quit {
             break;
@@ -538,6 +561,7 @@ impl AppState {
                 }
             }
             AppMessage::DocumentLoaded(doc) => {
+                self.doc_generation.fetch_add(1, Ordering::Relaxed);
                 self.active_doc_bookmarked = self.bookmarked_ids.contains(&doc.id);
                 self.in_doc_find_active = false;
                 self.in_doc_find_query.clear();
@@ -545,8 +569,8 @@ impl AppState {
                 self.find_match_idx = 0;
                 let normalized = doc.normalized.clone();
                 self.active_doc = Some(doc);
-                self.apply_rendered_markdown(&normalized);
                 self.reader_scroll = 0;
+                self.apply_rendered_markdown(&normalized);
             }
             AppMessage::LiveSearchCompleted(res) => {
                 if let ActiveModal::LiveSearch {
@@ -586,6 +610,7 @@ impl AppState {
                     if auto_save {
                         self.spawn_save_page(page, "web-notes".to_string(), "notes".to_string());
                     } else {
+                        self.doc_generation.fetch_add(1, Ordering::Relaxed);
                         let md = page.markdown.clone();
                         self.active_doc = Some(Document {
                             id: -1,
@@ -597,8 +622,8 @@ impl AppState {
                             normalized: md.clone(),
                             updated_at: 0,
                         });
-                        self.apply_rendered_markdown(&md);
                         self.reader_scroll = 0;
+                        self.apply_rendered_markdown(&md);
 
                         if let ActiveModal::UrlFetch {
                             loading,
@@ -677,8 +702,22 @@ impl AppState {
                     self.spawn_search();
                 }
             }
-            AppMessage::ImageLoaded { key, result } => {
-                self.image_manager.borrow_mut().insert_result(key, result);
+            AppMessage::ImageLoaded { key, result } => match result {
+                Ok(prepared) => {
+                    self.image_manager
+                        .borrow_mut()
+                        .insert_result(key, Ok(prepared));
+                }
+                Err(Some(err)) => {
+                    self.image_manager.borrow_mut().insert_result(key, Err(err));
+                }
+                Err(None) => {
+                    // Cancelled because user switched documents; clear Loading slot so revisiting loads it
+                    self.image_manager.borrow_mut().clear_if_loading(&key);
+                }
+            },
+            AppMessage::ImageEncoded(encoded) => {
+                self.image_manager.borrow_mut().insert_encoded(encoded);
             }
             AppMessage::UpdateAvailable(tag) => {
                 self.available_update = Some(tag);
@@ -717,33 +756,122 @@ impl AppState {
         self.rendered_links = rendered.links;
         self.rendered_code_blocks = rendered.code_blocks;
         self.rendered_headings = rendered.headings;
-        self.rendered_images = rendered.images;
+        let mut images = rendered.images;
+        let ctx = self.active_image_context();
+        for img in &mut images {
+            img.cache_key = canonical_image_key(&img.src, &ctx);
+        }
+        self.rendered_images = images;
         if self.find_match_idx >= rendered.find_matches.len() {
             self.find_match_idx = 0;
         }
         self.find_matches = rendered.find_matches;
-        self.prefetch_rendered_images();
+        self.prefetch_visible_images();
     }
 
-    fn prefetch_rendered_images(&self) {
+    fn active_image_context(&self) -> ImageContext {
+        let Some(doc) = &self.active_doc else {
+            return ImageContext::default();
+        };
+        let repo_lower = doc.repo.to_ascii_lowercase();
+        let repo_url = self.repo_urls.get(&repo_lower).cloned();
+        let repo_dir = if repo_url.is_some() {
+            Some(self.paths.repos_dir.join(&doc.repo))
+        } else {
+            None
+        };
+        let repo_head_sha = repo_dir.as_deref().and_then(read_local_head_sha);
+        let page_source_url = if doc.filepath.starts_with("http://")
+            || doc.filepath.starts_with("https://")
+        {
+            Some(doc.filepath.clone())
+        } else {
+            extract_source_url_from_markdown(&doc.normalized)
+        };
+
+        ImageContext {
+            doc_filepath: Some(doc.filepath.clone()),
+            repo_dir,
+            repo_url,
+            repo_head_sha,
+            page_source_url,
+        }
+    }
+
+    /// Viewport-prioritized non-blocking image prefetch: immediately loads images on screen and
+    /// within ~2 viewports ahead of `reader_scroll` so top diagrams pop in without waiting on
+    /// images far down a long document.
+    fn prefetch_visible_images(&self) {
         if self.rendered_images.is_empty() {
             return;
         }
-        let doc_fp = self.active_doc.as_ref().map(|d| d.filepath.as_str());
-        for img in &self.rendered_images {
-            let key = img.src.clone();
+        let ctx = self.active_image_context();
+        let scroll = self.reader_scroll as usize;
+        let viewport_h = (self.regions.borrow().reader_text.height as usize).max(36);
+        let window_start = scroll.saturating_sub(viewport_h / 2);
+        let window_end = scroll.saturating_add(viewport_h * 3);
+
+        let inline_w = self.last_reader_width.saturating_sub(4).clamp(16, 160) as u16;
+        let inline_rect = Rect::new(0, 0, inline_w, INLINE_IMAGE_ROWS as u16);
+
+        let picker = self.image_manager.borrow().picker_clone();
+        let current_gen = self.doc_generation.load(Ordering::Relaxed);
+
+        // Prioritize images inside/near the current scroll viewport (always include the first 4 images)
+        for (idx, img) in self.rendered_images.iter().enumerate() {
+            let in_window = idx < 4 || (img.end_line >= window_start && img.start_line <= window_end);
+            if !in_window {
+                continue;
+            }
+            let key = img.cache_key.clone();
             let should_load = self.image_manager.borrow_mut().mark_loading_if_new(&key);
             if !should_load {
                 continue;
             }
-            let source = resolve_image_source(&key, doc_fp);
+            let source = resolve_image_source(&img.src, &ctx);
             let client = self.http_client.clone();
             let cache_dir = self.paths.images_cache_dir.clone();
             let offline = self.offline_mode;
+            let picker_clone = picker.clone();
+            let sem = Arc::clone(&self.image_sem);
+            let active_gen = Arc::clone(&self.doc_generation);
             let tx = self.tx.clone();
             tokio::spawn(async move {
-                let result = load_image_async(client, cache_dir, source, offline).await;
+                let result = load_and_prepare_image_async(
+                    client,
+                    cache_dir,
+                    source,
+                    offline,
+                    picker_clone,
+                    inline_rect,
+                    sem,
+                    current_gen,
+                    active_gen,
+                )
+                .await;
                 let _ = tx.send(AppMessage::ImageLoaded { key, result }).await;
+            });
+        }
+    }
+
+    /// Spawn background `spawn_blocking` tasks for any off-thread resize/clip/modal encodes
+    /// requested during the latest `draw()` pass (keeps scrolling & modal opening 100% lag-free).
+    fn drain_pending_image_encodes(&self) {
+        let jobs = self.image_manager.borrow_mut().drain_pending_encodes();
+        if jobs.is_empty() {
+            return;
+        }
+        let picker = self.image_manager.borrow().picker_clone();
+        for job in jobs {
+            let picker_clone = picker.clone();
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                if let Ok(Some(encoded)) =
+                    tokio::task::spawn_blocking(move || encode_protocol_blocking(&picker_clone, job))
+                        .await
+                {
+                    let _ = tx.send(AppMessage::ImageEncoded(encoded)).await;
+                }
             });
         }
     }
@@ -754,6 +882,39 @@ impl AppState {
             return;
         }
         let selected = initial_idx.min(self.rendered_images.len().saturating_sub(1));
+        // Ensure the selected image is kicked off immediately even if far down the document
+        if let Some(img) = self.rendered_images.get(selected) {
+            let key = img.cache_key.clone();
+            if self.image_manager.borrow_mut().mark_loading_if_new(&key) {
+                let ctx = self.active_image_context();
+                let source = resolve_image_source(&img.src, &ctx);
+                let client = self.http_client.clone();
+                let cache_dir = self.paths.images_cache_dir.clone();
+                let offline = self.offline_mode;
+                let picker = self.image_manager.borrow().picker_clone();
+                let inline_w = self.last_reader_width.saturating_sub(4).clamp(16, 160) as u16;
+                let inline_rect = Rect::new(0, 0, inline_w, INLINE_IMAGE_ROWS as u16);
+                let sem = Arc::clone(&self.image_sem);
+                let current_gen = self.doc_generation.load(Ordering::Relaxed);
+                let active_gen = Arc::clone(&self.doc_generation);
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let result = load_and_prepare_image_async(
+                        client,
+                        cache_dir,
+                        source,
+                        offline,
+                        picker,
+                        inline_rect,
+                        sem,
+                        current_gen,
+                        active_gen,
+                    )
+                    .await;
+                    let _ = tx.send(AppMessage::ImageLoaded { key, result }).await;
+                });
+            }
+        }
         self.modal = ActiveModal::ImageViewer {
             images: self.rendered_images.clone(),
             selected,
@@ -2202,18 +2363,18 @@ impl AppState {
                     if !images.is_empty() {
                         selected = (selected + 1) % images.len();
                     }
-                    self.modal = ActiveModal::ImageViewer { images, selected };
+                    self.open_image_viewer(selected);
                 }
                 KeyCode::Left | KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('p') => {
                     if !images.is_empty() {
                         selected = (selected + images.len() - 1) % images.len();
                     }
-                    self.modal = ActiveModal::ImageViewer { images, selected };
+                    self.open_image_viewer(selected);
                 }
                 KeyCode::Char('o') | KeyCode::Enter => {
                     if let Some(img) = images.get(selected) {
-                        let doc_fp = self.active_doc.as_ref().map(|d| d.filepath.as_str());
-                        match open_image_externally(&img.src, doc_fp) {
+                        let ctx = self.active_image_context();
+                        match open_image_externally(&img.src, &ctx) {
                             Ok(opened) => {
                                 self.status_message = format!("Opened image: {opened}");
                             }
@@ -2667,14 +2828,29 @@ fn open_url_in_browser(raw_url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Produce a collision-free cache key for an image reference within a document context.
+fn canonical_image_key(src: &str, ctx: &ImageContext) -> String {
+    match resolve_image_source(src, ctx) {
+        ResolvedImageSource::RemoteUrls(urls) if !urls.is_empty() => urls[0].clone(),
+        ResolvedImageSource::LocalFile(path) => path.to_string_lossy().into_owned(),
+        _ => format!("{}::{}", ctx.doc_filepath.as_deref().unwrap_or(""), src),
+    }
+}
+
 /// Safely open a resolved remote image URL or existing local image file in the system viewer.
-fn open_image_externally(src: &str, doc_filepath: Option<&str>) -> std::io::Result<String> {
+fn open_image_externally(src: &str, ctx: &ImageContext) -> std::io::Result<String> {
     use std::process::{Command, Stdio};
 
-    match resolve_image_source(src, doc_filepath) {
-        ResolvedImageSource::RemoteUrl(url) => {
-            open_url_in_browser(&url)?;
-            Ok(url)
+    match resolve_image_source(src, ctx) {
+        ResolvedImageSource::RemoteUrls(urls) => {
+            let Some(url) = urls.first() else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "No image URL to open",
+                ));
+            };
+            open_url_in_browser(url)?;
+            Ok(url.clone())
         }
         ResolvedImageSource::LocalFile(path) => {
             if !path.exists() {

@@ -46,6 +46,7 @@ pub struct RenderedImage {
     pub end_line: usize,
     pub alt: String,
     pub src: String,
+    pub cache_key: String,
 }
 
 /// Compiled Markdown output with exact visual-line metadata for mouse clicks, images, TOC, and `Ctrl+F`.
@@ -890,6 +891,7 @@ fn push_image_block(
             image_height: INLINE_IMAGE_ROWS,
             end_line,
             alt,
+            cache_key: trimmed_src.clone(),
             src: trimmed_src,
         });
     } else {
@@ -912,6 +914,7 @@ fn push_image_block(
             image_height: 0,
             end_line,
             alt,
+            cache_key: trimmed_src.clone(),
             src: trimmed_src,
         });
     }
