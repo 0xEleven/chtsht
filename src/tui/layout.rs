@@ -861,6 +861,7 @@ fn render_status_bar(
     // Calm, minimalist 7-item footer (all other shortcuts live in `?` Help)
     let buttons: Vec<(&str, String, StatusAction)> = vec![
         ("/", " Search  ".to_string(), StatusAction::Search),
+        ("G", " Guided  ".to_string(), StatusAction::Guided),
         ("f", " Focus  ".to_string(), StatusAction::Fullscreen),
         ("y", " Copy  ".to_string(), StatusAction::Code),
         ("t", " Outline  ".to_string(), StatusAction::Outline),

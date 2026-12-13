@@ -4,7 +4,8 @@ A fast, calm, offline-first CLI & TUI cybersecurity knowledge engine, technique 
 
 ## Highlights
 
-- **44,000+ offline guides, techniques, commands & CTF writeups** indexed into bundled SQLite FTS5 (`Okapi BM25F` + `Damerau-Levenshtein` typo tolerance + `Reciprocal Rank Fusion`).
+- **44,000+ offline guides, techniques, commands & CTF writeups** indexed into bundled SQLite FTS5 with **Google-style multi-stage ranking** (exact phrase/title boost + `Okapi BM25F` + security concept synonyms + relaxed quorum OR fallback + `Damerau-Levenshtein` typo tolerance + `Reciprocal Rank Fusion`, returning up to 300 local matches + 30–40 Web Live results).
+- **HTB-Style Guided Mode (`G`) — Learn Without Spoilers:** Press **`G`** on any HTB box, CTF writeup (local or Web Live), or technique guide to hide the full writeup and solve it step-by-step through progressive checkpoints (**Recon → Enumeration → Foothold → PrivEsc → Mastery**) with answer verification, 3-tier hints (`Ctrl+H`), explicit single-step reveal (`Ctrl+R`), methodology takeaways, and persistent progress.
 - **Technique + Tool + Documentation sources out of the box:**
   - **Techniques & Handbooks:** MITRE ATT&CK Enterprise, HackTricks, HackTricks Cloud, PayloadsAllTheThings, InternalAllTheThings, The Hacker Recipes, OWASP WSTG / CheatSheetSeries / API Security / MASTG, Trail of Bits Testing Handbook, ir0nstone Cybersec Notes, RedTeaming Tactics (ired.team), Atomic Red Team, PortSwigger Academy.
   - **Commands & Living-off-the-Land:** `arsenal-ng` (254 tools / 3,000+ commands with `{{arg|default}}` auto-fill), GTFOBins, LOLBAS, LOOBins, LOLDrivers, HijackLibs, WADComs.
@@ -98,6 +99,7 @@ chtsht db optimize
 | `f` | Toggle Zen Focus reader (centered column) |
 | `Ctrl+F`, `n` / `N` | Search inside active document (next / previous match) |
 | `t` | Open Document Outline (jump to heading) |
+| `G` | Launch **HTB-Style Guided Mode** (zero-spoiler Q&A checkpoints) |
 | `y` / **Click code block** | Copy command with `vars.toml` & `{{arg\|default}}` filled |
 | `i` / **Click image** | Open full-resolution Image Lightbox (`I` toggles inline images) |
 | `o` / **Click link (`↗`)** | Open reference in browser (**Right-click** fetches in-app) |

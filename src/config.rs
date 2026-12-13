@@ -454,6 +454,7 @@ pub struct AppPaths {
     pub theme_file: PathBuf,
     pub last_sync_file: PathBuf,
     pub update_check_file: PathBuf,
+    pub guided_progress_file: PathBuf,
     pub db_path: PathBuf,
 }
 
@@ -492,6 +493,7 @@ impl AppPaths {
         let theme_file = config_dir.join("theme");
         let last_sync_file = data_dir.join("last_sync");
         let update_check_file = data_dir.join("update_check.json");
+        let guided_progress_file = data_dir.join("guided_progress.json");
         let db_path = data_dir.join("index.db");
 
         Self {
@@ -507,6 +509,7 @@ impl AppPaths {
             theme_file,
             last_sync_file,
             update_check_file,
+            guided_progress_file,
             db_path,
         }
     }

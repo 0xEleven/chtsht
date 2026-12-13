@@ -76,7 +76,7 @@ pub enum Commands {
         category: Option<String>,
 
         /// Maximum number of results to display.
-        #[arg(short, long, default_value_t = 20)]
+        #[arg(short, long, default_value_t = 30)]
         limit: usize,
 
         /// Output results as JSON.

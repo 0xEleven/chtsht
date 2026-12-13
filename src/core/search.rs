@@ -62,17 +62,9 @@ pub fn rrf_scores<K: Eq + std::hash::Hash + Clone>(
     scores
 }
 
-/// Parsed query with optional inline `cat:` / `repo:` qualifiers and sanitized FTS5 expression.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedQuery {
-    pub fts_expr: Option<String>,
-    pub category: Option<String>,
-    pub repo: Option<String>,
-}
-
-/// Expand common offensive-security / CTF abbreviations into OR-grouped FTS5 clauses
-/// so short queries like `sqli` or `privesc` surface full comprehensive guides instead of
-/// prefix-matching unrelated short stubs (like `sqlite3`).
+/// Expand common offensive-security / CTF abbreviations & domain concepts into OR-grouped FTS5
+/// clauses so searching by technique (e.g. `malicious document`, `sqli`, `privesc`, `adcs`, `stego`)
+/// surfaces rich, relevant guides even when authors use alternate terminology.
 fn expand_security_alias(token: &str) -> Option<&'static str> {
     match token.to_ascii_lowercase().as_str() {
         "sqli" => Some("(\"sql injection\" OR \"sqli\")"),
@@ -93,8 +85,66 @@ fn expand_security_alias(token: &str) -> Option<&'static str> {
         "jwt" => Some("(\"json web token\" OR \"jwt\")"),
         "cmdi" => Some("(\"command injection\" OR \"cmdi\")"),
         "deser" => Some("(\"deserialization\" OR \"insecure deserialization\")"),
+        "maldoc" | "maldocs" => Some("(\"malicious document\" OR \"office\" OR \"macro\" OR \"oledump\" OR \"olevba\" OR \"maldoc\")"),
+        "stego" => Some("(\"steganography\" OR \"stego\" OR \"steghide\" OR \"zsteg\" OR \"exiftool\")"),
+        "forensics" => Some("(\"forensics\" OR \"volatility\" OR \"pcap\" OR \"wireshark\" OR \"memory\" OR \"autopsy\")"),
+        "reversing" | "rev" => Some("(\"reverse engineering\" OR \"reversing\" OR \"ghidra\" OR \"radare2\" OR \"disassembly\")"),
+        "pwn" => Some("(\"binary exploitation\" OR \"pwn\" OR \"buffer overflow\" OR \"rop\" OR \"heap\")"),
+        "crypto" => Some("(\"cryptography\" OR \"crypto\" OR \"rsa\" OR \"aes\" OR \"cipher\")"),
+        "pivot" | "pivoting" => Some("(\"pivoting\" OR \"tunneling\" OR \"chisel\" OR \"ligolo\" OR \"sshuttle\" OR \"proxychains\")"),
+        "k8s" => Some("(\"kubernetes\" OR \"k8s\" OR \"kubectl\")"),
+        "ad" => Some("(\"active directory\" OR \"kerberos\" OR \"ldap\" OR \"bloodhound\")"),
+        "smb" => Some("(\"smb\" OR \"samba\" OR \"smbclient\" OR \"netexec\" OR \"crackmapexec\")"),
+        "kerberoast" | "kerberoasting" => Some("(\"kerberoast\" OR \"kerberoasting\" OR \"spn\" OR \"getuserspns\")"),
+        "asrep" | "asreproast" => Some("(\"asrep\" OR \"as-rep\" OR \"asreproast\" OR \"getnpusers\")"),
+        "macro" | "macros" => Some("(\"macro\" OR \"macros\" OR \"vba\" OR \"olevba\" OR \"oledump\")"),
         _ => None,
     }
+}
+
+/// Expand well-known multi-word security phrases into richer concept groups.
+fn expand_phrase_concepts(raw_lower: &str) -> Option<&'static str> {
+    if raw_lower.contains("malicious document") || raw_lower.contains("document analysis") {
+        return Some(
+            "(\"malicious document\" OR \"office file analysis\" OR \"pdf file analysis\" OR \"vba macro\" OR \"oledump\" OR \"olevba\" OR \"oletools\" OR \"template injection\" OR \"macro\")",
+        );
+    }
+    if raw_lower.contains("active directory") {
+        return Some(
+            "(\"active directory\" OR \"kerberoasting\" OR \"bloodhound\" OR \"adcs\" OR \"ldap\" OR \"ntlm\")",
+        );
+    }
+    if raw_lower.contains("memory forensics") {
+        return Some("(\"memory forensics\" OR \"volatility\" OR \"memdump\" OR \"lsass\")");
+    }
+    if raw_lower.contains("network forensics") || raw_lower.contains("pcap analysis") {
+        return Some("(\"pcap\" OR \"wireshark\" OR \"tshark\" OR \"network forensics\")");
+    }
+    if raw_lower.contains("container escape") || raw_lower.contains("docker escape") {
+        return Some("(\"docker escape\" OR \"container escape\" OR \"docker breakout\" OR \"privileged container\")");
+    }
+    None
+}
+
+fn is_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "a" | "an" | "the" | "of" | "in" | "on" | "at" | "to" | "for" | "with" | "by" | "from"
+            | "and" | "or" | "is" | "are" | "was" | "how" | "what" | "why" | "when" | "where"
+            | "into" | "via" | "using"
+    )
+}
+
+/// Parsed query with optional inline `cat:` / `repo:` qualifiers, strict/relaxed FTS5 expressions,
+/// and exact phrase metadata for Google-style precision + deep recall.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedQuery {
+    pub fts_expr: Option<String>,
+    pub relaxed_fts_expr: Option<String>,
+    pub exact_phrase: Option<String>,
+    pub content_terms: Vec<String>,
+    pub category: Option<String>,
+    pub repo: Option<String>,
 }
 
 /// Sanitize raw user input into a safe FTS5 MATCH expression with prefix matching.
@@ -106,6 +156,8 @@ pub fn parse_and_sanitize_query(raw: &str) -> ParsedQuery {
     let mut category = None;
     let mut repo = None;
     let mut tokens = Vec::new();
+    let mut plain_words = Vec::new();
+    let mut content_terms = Vec::new();
 
     for part in raw.split_whitespace() {
         if let Some(val) = part
@@ -128,6 +180,7 @@ pub fn parse_and_sanitize_query(raw: &str) -> ParsedQuery {
             let clean: String = val.chars().filter(|c| c.is_ascii_digit()).collect();
             if !clean.is_empty() {
                 tokens.push(format!("\"{clean}\""));
+                content_terms.push(clean);
             }
             continue;
         }
@@ -138,6 +191,7 @@ pub fn parse_and_sanitize_query(raw: &str) -> ParsedQuery {
                 .collect();
             if !clean.is_empty() {
                 tokens.push(format!("\"{clean}\"*"));
+                content_terms.push(clean.to_ascii_lowercase());
             }
             continue;
         }
@@ -153,11 +207,15 @@ pub fn parse_and_sanitize_query(raw: &str) -> ParsedQuery {
             continue;
         }
 
+        let lower = trimmed.to_ascii_lowercase();
+        plain_words.push(lower.clone());
+        if !is_stopword(&lower) {
+            content_terms.push(lower);
+        }
+
         if let Some(expanded) = expand_security_alias(trimmed) {
             tokens.push(expanded.to_string());
         } else {
-            // Quote every token (so reserved words like AND/OR/NOT/NEAR and hyphens are safe)
-            // and append `*` for fast prefix matching.
             let escaped = trimmed.replace('"', "\"\"");
             tokens.push(format!("\"{escaped}\"*"));
         }
@@ -169,8 +227,41 @@ pub fn parse_and_sanitize_query(raw: &str) -> ParsedQuery {
         Some(tokens.join(" AND "))
     };
 
+    // Build relaxed OR + concept-expansion query for Google-style deep recall when strict AND is sparse
+    let joined_plain = plain_words.join(" ");
+    let mut relaxed_clauses: Vec<String> = Vec::new();
+    if let Some(concept) = expand_phrase_concepts(&joined_plain) {
+        relaxed_clauses.push(concept.to_string());
+    }
+    for term in &content_terms {
+        if term.len() < 2 {
+            continue;
+        }
+        if let Some(expanded) = expand_security_alias(term) {
+            relaxed_clauses.push(expanded.to_string());
+        } else {
+            let escaped = term.replace('"', "\"\"");
+            relaxed_clauses.push(format!("\"{escaped}\"*"));
+        }
+    }
+    let relaxed_fts_expr = if relaxed_clauses.len() >= 2 || expand_phrase_concepts(&joined_plain).is_some()
+    {
+        Some(relaxed_clauses.join(" OR "))
+    } else {
+        None
+    };
+
+    let exact_phrase = if plain_words.len() >= 2 {
+        Some(joined_plain)
+    } else {
+        None
+    };
+
     ParsedQuery {
         fts_expr,
+        relaxed_fts_expr,
+        exact_phrase,
+        content_terms,
         category,
         repo,
     }
@@ -196,97 +287,57 @@ pub fn search_documents(
     let limit_i64 = limit.clamp(1, 500) as i64;
 
     if let Some(fts_expr) = parsed.fts_expr {
-        let sql = r#"
-            SELECT
-                d.id,
-                d.filepath,
-                d.repo,
-                d.category,
-                d.title,
-                snippet(documents_fts, 3, '[', ']', '…', 24) AS snip,
-                (
-                    bm25(documents_fts, 10.0, 2.5, 1.5, 1.5)
-                    -- Depth bonus (more negative = better in SQLite BM25):
-                    -- Reward rich, detailed guides over tiny stubs
-                    - CASE
-                        WHEN length(d.normalized) >= 12000 THEN 4.5
-                        WHEN length(d.normalized) >= 4000  THEN 3.0
-                        WHEN length(d.normalized) >= 1500  THEN 1.2
-                        WHEN length(d.normalized) < 700    THEN -3.5
-                        ELSE 0.0
-                      END
-                    -- Flagship deep-guide source boost
-                    - CASE d.repo
-                        WHEN 'hacktricks'                   THEN 2.5
-                        WHEN 'payloads-all-the-things'      THEN 2.5
-                        WHEN 'mitre-attack'                 THEN 2.3
-                        WHEN 'internal-all-the-things'      THEN 2.2
-                        WHEN 'the-hacker-recipes'           THEN 2.2
-                        WHEN 'trailofbits-testing-handbook' THEN 2.0
-                        WHEN 'ir0nstone-cybersec-notes'     THEN 2.0
-                        WHEN 'owasp-cheatsheets'            THEN 2.0
-                        WHEN 'owasp-wstg'                   THEN 1.8
-                        WHEN 'ired-team'                    THEN 1.8
-                        WHEN 'arsenal-ng'                   THEN 1.8
-                        WHEN '0xdf-cheatsheets'             THEN 2.0
-                        WHEN 'devhints'                     THEN 1.6
-                        WHEN 'pure-bash-bible'              THEN 1.6
-                        WHEN 'cryptohack-book'              THEN 2.0
-                        WHEN 'pwncollege-software-exploitation' THEN 1.9
-                        WHEN 'pwncollege-intro'             THEN 1.8
-                        WHEN 'pwncollege-system-security'   THEN 1.8
-                        WHEN 'pwncollege-linux-luminarium'  THEN 1.6
-                        WHEN 'ctfsearch'                    THEN 0.8
-                        WHEN 'pentest-book'                 THEN 1.5
-                        WHEN 'oscp-cheatsheet'              THEN 1.5
-                        WHEN 'ctf-wiki-en'                  THEN 1.5
-                        WHEN 'hacking-skills'               THEN 1.8
-                        WHEN 'tldr-pages'                   THEN -2.0
-                        WHEN 'hijacklibs'                   THEN -2.0
-                        ELSE 0.0
-                      END
-                ) AS rank,
-                length(d.normalized) AS doc_len
-            FROM documents_fts
-            JOIN documents d ON d.id = documents_fts.rowid
-            WHERE documents_fts MATCH ?1
-              AND (?2 IS NULL OR lower(d.category) = lower(?2))
-              AND (?3 IS NULL OR lower(d.repo) = lower(?3))
-            ORDER BY rank ASC
-            LIMIT ?4
-        "#;
+        let phrase_like = parsed
+            .exact_phrase
+            .as_deref()
+            .map(|p| format!("%{p}%"));
+        let raw_title_like = {
+            let trimmed = raw_query.trim().to_ascii_lowercase();
+            if trimmed.len() >= 3 && !trimmed.contains(':') {
+                Some(format!("%{trimmed}%"))
+            } else {
+                None
+            }
+        };
 
-        let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map(
-            params![fts_expr, effective_cat, effective_repo, limit_i64],
-            |row| {
-                Ok(SearchHit {
-                    id: row.get(0)?,
-                    filepath: row.get(1)?,
-                    repo: row.get(2)?,
-                    category: row.get(3)?,
-                    title: row.get(4)?,
-                    snippet: row.get(5)?,
-                    score: row.get(6)?,
-                    doc_len: row.get::<_, i64>(7).unwrap_or(0).max(0) as usize,
-                })
-            },
+        let mut hits = run_fts_query(
+            conn,
+            &fts_expr,
+            effective_cat.as_deref(),
+            effective_repo.as_deref(),
+            phrase_like.as_deref(),
+            raw_title_like.as_deref(),
+            limit_i64,
         )?;
 
-        let mut hits = Vec::new();
-        for row in rows {
-            hits.push(row?);
+        // Stage 2 (Google-style deep recall): if strict AND returned fewer than 20 hits AND we have
+        // a relaxed OR / concept-expanded expression, run it and fuse via RRF so searching
+        // "malicious document analysis" surfaces Office/PDF/VBA/oledump guides too!
+        if hits.len() < 20 {
+            if let Some(relaxed_expr) = parsed.relaxed_fts_expr.as_deref() {
+                let relaxed_hits = run_fts_query(
+                    conn,
+                    relaxed_expr,
+                    effective_cat.as_deref(),
+                    effective_repo.as_deref(),
+                    phrase_like.as_deref(),
+                    raw_title_like.as_deref(),
+                    limit_i64.min(120),
+                )?;
+                if !relaxed_hits.is_empty() {
+                    hits = fuse_search_hits_rrf(hits, relaxed_hits, limit);
+                }
+            }
         }
 
-        // Typo-tolerant fallback: if BM25F returned fewer than 6 hits, run Damerau-Levenshtein
-        // fuzzy matching over document titles and fuse both rankings with Reciprocal Rank Fusion (RRF).
-        if hits.len() < 6 {
+        // Stage 3: Typo-tolerant & substring title fallback when recall is still low
+        if hits.len() < 10 {
             let fuzzy_hits = fuzzy_title_search(
                 conn,
                 raw_query,
                 effective_cat.as_deref(),
                 effective_repo.as_deref(),
-                limit.min(30),
+                limit.min(40),
             )?;
             if !fuzzy_hits.is_empty() {
                 hits = fuse_search_hits_rrf(hits, fuzzy_hits, limit);
@@ -350,6 +401,114 @@ pub fn search_documents(
 
         Ok(hits)
     }
+}
+
+/// Execute a single FTS5 query with exact-phrase title/body boosting and depth-aware BM25F.
+fn run_fts_query(
+    conn: &Connection,
+    fts_expr: &str,
+    effective_cat: Option<&str>,
+    effective_repo: Option<&str>,
+    phrase_like: Option<&str>,
+    raw_title_like: Option<&str>,
+    limit_i64: i64,
+) -> Result<Vec<SearchHit>> {
+    let sql = r#"
+        SELECT
+            d.id,
+            d.filepath,
+            d.repo,
+            d.category,
+            d.title,
+            snippet(documents_fts, 3, '[', ']', '…', 24) AS snip,
+            (
+                bm25(documents_fts, 12.0, 2.5, 1.5, 1.5)
+                -- Exact phrase / title match boost (Google-style precision):
+                - CASE
+                    WHEN ?5 IS NOT NULL AND lower(d.title) LIKE ?5 THEN 18.0
+                    WHEN ?4 IS NOT NULL AND lower(d.title) LIKE ?4 THEN 16.0
+                    WHEN ?4 IS NOT NULL AND lower(d.normalized) LIKE ?4 THEN 7.5
+                    ELSE 0.0
+                  END
+                -- Depth bonus (reward rich deep guides without burying legitimate CTF writeup titles)
+                - CASE
+                    WHEN length(d.normalized) >= 12000 THEN 4.0
+                    WHEN length(d.normalized) >= 4000  THEN 2.8
+                    WHEN length(d.normalized) >= 1500  THEN 1.2
+                    WHEN length(d.normalized) < 700 AND d.repo != 'ctfsearch'
+                         AND (?5 IS NULL OR lower(d.title) NOT LIKE ?5) THEN -2.5
+                    ELSE 0.0
+                  END
+                -- Flagship deep-guide source boost
+                - CASE d.repo
+                    WHEN 'hacktricks'                   THEN 2.5
+                    WHEN 'payloads-all-the-things'      THEN 2.5
+                    WHEN 'mitre-attack'                 THEN 2.3
+                    WHEN 'internal-all-the-things'      THEN 2.2
+                    WHEN 'the-hacker-recipes'           THEN 2.2
+                    WHEN 'trailofbits-testing-handbook' THEN 2.0
+                    WHEN 'ir0nstone-cybersec-notes'     THEN 2.0
+                    WHEN 'owasp-cheatsheets'            THEN 2.0
+                    WHEN 'owasp-wstg'                   THEN 1.8
+                    WHEN 'ired-team'                    THEN 1.8
+                    WHEN 'arsenal-ng'                   THEN 1.8
+                    WHEN '0xdf-cheatsheets'             THEN 2.0
+                    WHEN 'devhints'                     THEN 1.6
+                    WHEN 'pure-bash-bible'              THEN 1.6
+                    WHEN 'cryptohack-book'              THEN 2.0
+                    WHEN 'pwncollege-software-exploitation' THEN 1.9
+                    WHEN 'pwncollege-intro'             THEN 1.8
+                    WHEN 'pwncollege-system-security'   THEN 1.8
+                    WHEN 'pwncollege-linux-luminarium'  THEN 1.6
+                    WHEN 'ctfsearch'                    THEN 1.2
+                    WHEN 'pentest-book'                 THEN 1.5
+                    WHEN 'oscp-cheatsheet'              THEN 1.5
+                    WHEN 'ctf-wiki-en'                  THEN 1.5
+                    WHEN 'hacking-skills'               THEN 1.8
+                    WHEN 'tldr-pages'                   THEN -2.0
+                    WHEN 'hijacklibs'                   THEN -2.0
+                    ELSE 0.0
+                  END
+            ) AS rank,
+            length(d.normalized) AS doc_len
+        FROM documents_fts
+        JOIN documents d ON d.id = documents_fts.rowid
+        WHERE documents_fts MATCH ?1
+          AND (?2 IS NULL OR lower(d.category) = lower(?2))
+          AND (?3 IS NULL OR lower(d.repo) = lower(?3))
+        ORDER BY rank ASC
+        LIMIT ?6
+    "#;
+
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(
+        params![
+            fts_expr,
+            effective_cat,
+            effective_repo,
+            phrase_like,
+            raw_title_like,
+            limit_i64
+        ],
+        |row| {
+            Ok(SearchHit {
+                id: row.get(0)?,
+                filepath: row.get(1)?,
+                repo: row.get(2)?,
+                category: row.get(3)?,
+                title: row.get(4)?,
+                snippet: row.get(5)?,
+                score: row.get(6)?,
+                doc_len: row.get::<_, i64>(7).unwrap_or(0).max(0) as usize,
+            })
+        },
+    )?;
+
+    let mut hits = Vec::new();
+    for row in rows {
+        hits.push(row?);
+    }
+    Ok(hits)
 }
 
 /// Fuzzy title & repo matcher using Damerau-Levenshtein edit distance (<= 2) + subsequence bonus.

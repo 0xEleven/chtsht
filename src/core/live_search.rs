@@ -107,17 +107,25 @@ pub async fn live_web_search(
         return Ok(res);
     }
 
-    let oxdf_limit = (limit / 2).clamp(4, 8);
-    let (tavily_res, reddit_res, x_res, oxdf_res, wiki_res, google_res, ddg_res, gh_res) =
+    let oxdf_limit = (limit / 2).clamp(6, 12);
+    let writeup_ddg_query = if trimmed.to_ascii_lowercase().contains("writeup")
+        || trimmed.to_ascii_lowercase().contains("walkthrough")
+    {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed} writeup OR walkthrough OR ctf")
+    };
+    let (tavily_res, reddit_res, x_res, oxdf_res, wiki_res, google_res, ddg_res, ddg_wu_res, gh_res) =
         tokio::join!(
-            search_tavily(client, trimmed, limit.min(8)),
-            search_reddit(client, trimmed, None, limit.min(5)),
-            search_x(client, trimmed, limit.min(5)),
+            search_tavily(client, trimmed, limit.min(18)),
+            search_reddit(client, trimmed, None, limit.min(8)),
+            search_x(client, trimmed, limit.min(8)),
             search_0xdf(client, trimmed, oxdf_limit),
-            search_wikipedia(client, trimmed, limit.min(6)),
-            search_google(client, trimmed, limit.min(6)),
-            search_duckduckgo_html(client, trimmed, limit),
-            search_github_repos(client, trimmed, limit.min(6))
+            search_wikipedia(client, trimmed, limit.min(8)),
+            search_google(client, trimmed, limit.min(8)),
+            search_duckduckgo_html(client, trimmed, limit.min(15)),
+            search_duckduckgo_html(client, &writeup_ddg_query, limit.min(12)),
+            search_github_repos(client, trimmed, limit.min(12))
         );
 
     let tavily_items = match tavily_res {
@@ -162,13 +170,16 @@ pub async fn live_web_search(
             Vec::new()
         }
     };
-    let ddg_items = match ddg_res {
+    let mut ddg_items = match ddg_res {
         Ok(items) => items,
         Err(err) => {
             debug!(error = %err, "DuckDuckGo live search failed");
             Vec::new()
         }
     };
+    if let Ok(wu_items) = ddg_wu_res {
+        ddg_items.extend(wu_items);
+    }
     let gh_items = match gh_res {
         Ok(items) => items,
         Err(err) => {
@@ -425,7 +436,7 @@ async fn search_tavily_domains(
         query,
         search_depth: "basic",
         topic: "general",
-        max_results: limit.clamp(1, 10),
+        max_results: limit.clamp(1, 20),
         include_answer: false,
         include_domains: domains.to_vec(),
     };
