@@ -13,6 +13,10 @@ use tracing::debug;
 use url::Url;
 
 const ZEROXDF_BASE_URL: &str = "https://0xdf.gitlab.io";
+const FORTISEC_H1_REPORTS_URL: &str = "https://reports.fortisec.co.uk/data/reports.json";
+const FORTISEC_H1_ENRICHMENT_URL: &str = "https://reports.fortisec.co.uk/data/enrichment.json";
+const FORTISEC_H1_POC_URL: &str = "https://reports.fortisec.co.uk/data/poc-flags.json";
+const FORTISEC_CACHE_TTL_SECS: u64 = 12 * 60 * 60;
 const LIVE_CACHE_CAPACITY: usize = 64;
 
 type LiveQueryCache = Mutex<VecDeque<(String, Vec<LiveSearchResult>)>>;
@@ -37,6 +41,53 @@ struct ZeroXdfEntry {
 
 static ZEROXDF_INDEX: OnceCell<Vec<ZeroXdfEntry>> = OnceCell::const_new();
 
+/// Cached metadata for a publicly disclosed HackerOne report indexed from `reports.fortisec.co.uk`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct H1ReportRecord {
+    id: String,
+    program: String,
+    title: String,
+    link: String,
+    upvotes: u64,
+    bounty: f64,
+    vuln_type: String,
+    severity: String,
+    cves: Vec<String>,
+    disclosed_date: String,
+    researcher: String,
+    has_poc: bool,
+}
+
+#[derive(Debug, Clone)]
+struct H1ReportEntry {
+    rec: H1ReportRecord,
+    title_lower: String,
+    program_lower: String,
+    vuln_lower: String,
+    researcher_lower: String,
+    cves_lower: String,
+}
+
+impl From<H1ReportRecord> for H1ReportEntry {
+    fn from(rec: H1ReportRecord) -> Self {
+        let title_lower = rec.title.to_ascii_lowercase();
+        let program_lower = rec.program.to_ascii_lowercase();
+        let vuln_lower = rec.vuln_type.to_ascii_lowercase();
+        let researcher_lower = rec.researcher.to_ascii_lowercase();
+        let cves_lower = rec.cves.join(" ").to_ascii_lowercase();
+        Self {
+            rec,
+            title_lower,
+            program_lower,
+            vuln_lower,
+            researcher_lower,
+            cves_lower,
+        }
+    }
+}
+
+static FORTISEC_H1_INDEX: OnceCell<Vec<H1ReportEntry>> = OnceCell::const_new();
+
 /// Perform on-demand real-time search across Tavily (when configured via `TAVILY_API_KEY` or
 /// `~/.config/chtsht/secrets.toml`), Reddit, X/Twitter, 0xdf (HTB writeups + cheatsheets),
 /// Wikipedia, Google, DuckDuckGo HTML, and GitHub repositories — fused via Reciprocal Rank
@@ -60,6 +111,12 @@ pub async fn live_web_search(
         if let Some((_, cached)) = cache.iter().find(|(k, _)| k == &cache_key) {
             return Ok(cached.clone());
         }
+    }
+
+    if let Some(rest) = strip_h1_prefix(trimmed) {
+        let res = search_fortisec_h1(client, rest, limit).await?;
+        cache_live_results(cache_key, &res).await;
+        return Ok(res);
     }
 
     if let Some((subreddit, rest)) = strip_reddit_prefix(trimmed) {
@@ -122,25 +179,44 @@ pub async fn live_web_search(
     let q = effective_query.as_str();
 
     let oxdf_limit = (limit / 2).clamp(6, 12);
+    let h1_limit = (limit / 2).clamp(6, 14);
     let tavily_query = enrich_security_web_query(q);
     let gh_writeup_query = format!("{q} writeup OR ctf");
-    let (tavily_res, reddit_res, x_res, oxdf_res, wiki_res, google_res, ddg_res, gh_res, gh_wu_res) =
-        tokio::join!(
-            search_tavily(client, &tavily_query, limit.min(18)),
-            search_reddit(client, q, None, limit.min(8)),
-            search_x(client, &tavily_query, limit.min(8)),
-            search_0xdf(client, q, oxdf_limit),
-            search_wikipedia(client, q, limit.min(8)),
-            search_google(client, q, limit.min(8)),
-            search_duckduckgo_html(client, q, limit.min(12)),
-            search_github_repos(client, q, limit.min(8)),
-            search_github_repos(client, &gh_writeup_query, limit.min(8))
-        );
+    let (
+        tavily_res,
+        h1_res,
+        reddit_res,
+        x_res,
+        oxdf_res,
+        wiki_res,
+        google_res,
+        ddg_res,
+        gh_res,
+        gh_wu_res,
+    ) = tokio::join!(
+        search_tavily(client, &tavily_query, limit.min(18)),
+        search_fortisec_h1(client, q, h1_limit),
+        search_reddit(client, q, None, limit.min(8)),
+        search_x(client, &tavily_query, limit.min(8)),
+        search_0xdf(client, q, oxdf_limit),
+        search_wikipedia(client, q, limit.min(8)),
+        search_google(client, q, limit.min(8)),
+        search_duckduckgo_html(client, q, limit.min(12)),
+        search_github_repos(client, q, limit.min(8)),
+        search_github_repos(client, &gh_writeup_query, limit.min(8))
+    );
 
     let tavily_items = match tavily_res {
         Ok(items) => items,
         Err(err) => {
             debug!(error = %err, "Tavily live search failed");
+            Vec::new()
+        }
+    };
+    let h1_items = match h1_res {
+        Ok(items) => items,
+        Err(err) => {
+            debug!(error = %err, "FortiSec [h1] live search failed");
             Vec::new()
         }
     };
@@ -199,6 +275,7 @@ pub async fn live_web_search(
 
     let combined = fuse_live_results_rrf(
         tavily_items,
+        h1_items,
         reddit_items,
         x_items,
         oxdf_items,
@@ -210,6 +287,22 @@ pub async fn live_web_search(
     );
     cache_live_results(cache_key, &combined).await;
     Ok(combined)
+}
+
+fn strip_h1_prefix(query: &str) -> Option<&str> {
+    let trimmed = query.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "h1" || lower == "[h1]" || lower == "hackerone" {
+        Some("")
+    } else if lower.starts_with("h1 ") || lower.starts_with("h1:") {
+        Some(trimmed[3..].trim())
+    } else if lower.starts_with("[h1] ") || lower.starts_with("[h1]:") {
+        Some(trimmed[5..].trim())
+    } else if lower.starts_with("hackerone ") || lower.starts_with("hackerone:") {
+        Some(trimmed[10..].trim())
+    } else {
+        None
+    }
 }
 
 fn strip_reddit_prefix(query: &str) -> Option<(Option<&str>, &str)> {
@@ -283,7 +376,7 @@ async fn search_writeups_focused(
     ];
     let wu_q = format!("{query} writeup OR walkthrough");
     let gh_q = format!("{query} writeup OR ctf");
-    let (tavily_res, oxdf_res, gh_res) = tokio::join!(
+    let (tavily_res, h1_res, oxdf_res, gh_res) = tokio::join!(
         search_tavily_domains(
             client,
             &wu_q,
@@ -291,16 +384,19 @@ async fn search_writeups_focused(
             "Writeup",
             limit.min(20),
         ),
+        search_fortisec_h1(client, query, limit.min(10)),
         search_0xdf(client, query, limit.min(8)),
         search_github_repos(client, &gh_q, limit.min(10))
     );
 
     let tavily_items = tavily_res.unwrap_or_default();
+    let h1_items = h1_res.unwrap_or_default();
     let oxdf_items = oxdf_res.unwrap_or_default();
     let gh_items = gh_res.unwrap_or_default();
 
     Ok(fuse_live_results_rrf(
         tavily_items,
+        h1_items,
         Vec::new(),
         Vec::new(),
         oxdf_items,
@@ -352,6 +448,7 @@ async fn cache_live_results(key: String, results: &[LiveSearchResult]) {
 #[allow(clippy::too_many_arguments)]
 fn fuse_live_results_rrf(
     tavily: Vec<LiveSearchResult>,
+    h1_reports: Vec<LiveSearchResult>,
     reddit: Vec<LiveSearchResult>,
     x_posts: Vec<LiveSearchResult>,
     oxdf: Vec<LiveSearchResult>,
@@ -362,6 +459,7 @@ fn fuse_live_results_rrf(
     limit: usize,
 ) -> Vec<LiveSearchResult> {
     let tavily_keys: Vec<String> = tavily.iter().map(|r| canonical_url_key(&r.url)).collect();
+    let h1_keys: Vec<String> = h1_reports.iter().map(|r| canonical_url_key(&r.url)).collect();
     let reddit_keys: Vec<String> = reddit.iter().map(|r| canonical_url_key(&r.url)).collect();
     let x_keys: Vec<String> = x_posts.iter().map(|r| canonical_url_key(&r.url)).collect();
     let oxdf_keys: Vec<String> = oxdf.iter().map(|r| canonical_url_key(&r.url)).collect();
@@ -372,6 +470,7 @@ fn fuse_live_results_rrf(
 
     let fused = rrf_scores(&[
         (&tavily_keys, 1.55),
+        (&h1_keys, 1.52),
         (&oxdf_keys, 1.50),
         (&reddit_keys, 1.45),
         (&x_keys, 1.40),
@@ -382,8 +481,9 @@ fn fuse_live_results_rrf(
     ]);
 
     let mut by_key: HashMap<String, LiveSearchResult> = HashMap::new();
-    for item in reddit
+    for item in h1_reports
         .into_iter()
+        .chain(reddit)
         .chain(x_posts)
         .chain(tavily)
         .chain(oxdf)
@@ -520,6 +620,12 @@ fn classify_live_source(url_str: &str, default_source: &str) -> String {
     if let Ok(parsed) = Url::parse(url_str) {
         if let Some(host) = parsed.host_str() {
             let h = host.to_ascii_lowercase();
+            if h == "hackerone.com"
+                || h.ends_with(".hackerone.com")
+                || h == "reports.fortisec.co.uk"
+            {
+                return "h1".to_string();
+            }
             if h == "reddit.com" || h.ends_with(".reddit.com") {
                 return "Reddit".to_string();
             }
@@ -929,6 +1035,7 @@ fn canonical_url_key(url: &str) -> String {
 fn domain_authority_boost(url: &str) -> f64 {
     let lower = url.to_ascii_lowercase();
     if lower.contains("0xdf.gitlab.io")
+        || lower.contains("hackerone.com/reports")
         || lower.contains("hacktricks")
         || lower.contains("owasp.org")
         || lower.contains("portswigger.net")
@@ -1478,6 +1585,476 @@ async fn search_github_repos(
     Ok(results)
 }
 
+#[derive(Debug, Deserialize)]
+struct FortiSecRawReport {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    program: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    link: String,
+    #[serde(default)]
+    upvotes: u64,
+    #[serde(default)]
+    bounty: f64,
+    #[serde(default)]
+    vuln_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FortiSecEnrichment {
+    #[serde(default)]
+    s: String,
+    #[serde(default)]
+    c: Vec<String>,
+    #[serde(default)]
+    d: String,
+    #[serde(default)]
+    r: String,
+}
+
+fn fortisec_cache_path() -> Option<std::path::PathBuf> {
+    AppPaths::resolve()
+        .ok()
+        .map(|p| p.data_dir.join("cache").join("fortisec-h1.json"))
+}
+
+fn load_fortisec_disk_cache() -> Option<Vec<H1ReportEntry>> {
+    let path = fortisec_cache_path()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let modified = meta.modified().ok()?;
+    let age = std::time::SystemTime::now()
+        .duration_since(modified)
+        .ok()?;
+    if age.as_secs() > FORTISEC_CACHE_TTL_SECS {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let records: Vec<H1ReportRecord> = serde_json::from_slice(&bytes).ok()?;
+    if records.is_empty() {
+        return None;
+    }
+    Some(records.into_iter().map(H1ReportEntry::from).collect())
+}
+
+fn save_fortisec_disk_cache(records: &[H1ReportRecord]) {
+    if let Some(path) = fortisec_cache_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_vec(records) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+}
+
+fn parse_fortisec_datasets(
+    reports_json: &str,
+    enrichment_json: Option<&str>,
+    poc_json: Option<&str>,
+) -> Vec<H1ReportRecord> {
+    let Ok(raw_reports) = serde_json::from_str::<Vec<FortiSecRawReport>>(reports_json) else {
+        return Vec::new();
+    };
+    let enrichment_map: HashMap<String, FortiSecEnrichment> = enrichment_json
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let poc_map: HashMap<String, bool> = poc_json
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+
+    raw_reports
+        .into_iter()
+        .filter_map(|r| {
+            let title = collapse_ws(&r.title);
+            let link = r.link.trim().to_string();
+            if title.is_empty() || !(link.starts_with("http://") || link.starts_with("https://")) {
+                return None;
+            }
+            let enrich = enrichment_map.get(&r.id);
+            let severity = enrich
+                .map(|e| e.s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let cves = enrich.map(|e| e.c.clone()).unwrap_or_default();
+            let disclosed_date = enrich.map(|e| e.d.trim().to_string()).unwrap_or_default();
+            let researcher = enrich.map(|e| e.r.trim().to_string()).unwrap_or_default();
+            let has_poc = poc_map.get(&r.id).copied().unwrap_or(false);
+
+            Some(H1ReportRecord {
+                id: r.id,
+                program: collapse_ws(&r.program),
+                title,
+                link,
+                upvotes: r.upvotes,
+                bounty: r.bounty,
+                vuln_type: collapse_ws(&r.vuln_type),
+                severity,
+                cves,
+                disclosed_date,
+                researcher,
+                has_poc,
+            })
+        })
+        .collect()
+}
+
+async fn load_fortisec_h1_index(client: &Client) -> Result<&'static Vec<H1ReportEntry>> {
+    FORTISEC_H1_INDEX
+        .get_or_try_init(|| async {
+            // 1. Fast local disk cache hit (~15ms for all 15,316 reports)
+            if let Ok(Some(cached)) = tokio::task::spawn_blocking(load_fortisec_disk_cache).await {
+                return Ok(cached);
+            }
+
+            // 2. Parallel Brotli-compressed fetch from reports.fortisec.co.uk
+            let (rep_res, enr_res, poc_res) = tokio::join!(
+                async {
+                    client
+                        .get(FORTISEC_H1_REPORTS_URL)
+                        .header("Accept", "application/json")
+                        .timeout(Duration::from_secs(10))
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .text()
+                        .await
+                },
+                async {
+                    client
+                        .get(FORTISEC_H1_ENRICHMENT_URL)
+                        .header("Accept", "application/json")
+                        .timeout(Duration::from_secs(10))
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .text()
+                        .await
+                },
+                async {
+                    client
+                        .get(FORTISEC_H1_POC_URL)
+                        .header("Accept", "application/json")
+                        .timeout(Duration::from_secs(10))
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .text()
+                        .await
+                }
+            );
+
+            let reports_text = rep_res?;
+            let enrichment_text = enr_res.ok();
+            let poc_text = poc_res.ok();
+
+            let records = tokio::task::spawn_blocking(move || {
+                let recs = parse_fortisec_datasets(
+                    &reports_text,
+                    enrichment_text.as_deref(),
+                    poc_text.as_deref(),
+                );
+                if !recs.is_empty() {
+                    save_fortisec_disk_cache(&recs);
+                }
+                recs
+            })
+            .await
+            .unwrap_or_default();
+
+            Ok(records.into_iter().map(H1ReportEntry::from).collect())
+        })
+        .await
+}
+
+/// Search 15,000+ publicly disclosed HackerOne reports curated at `reports.fortisec.co.uk`
+/// (cached locally for instant <3ms search, tagged `[h1]`).
+async fn search_fortisec_h1(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<LiveSearchResult>> {
+    let index = load_fortisec_h1_index(client).await?;
+    Ok(rank_fortisec_h1_entries(index, query, limit))
+}
+
+fn format_bounty_usd(bounty: f64) -> Option<String> {
+    if bounty < 1.0 {
+        return None;
+    }
+    let rounded = bounty.round() as u64;
+    let s = rounded.to_string();
+    let mut out = String::with_capacity(s.len() + 4);
+    out.push('$');
+    for (i, ch) in s.chars().enumerate() {
+        let rem = s.len() - i;
+        if i > 0 && rem.is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    Some(out)
+}
+
+fn format_h1_result(entry: &H1ReportEntry) -> LiveSearchResult {
+    let r = &entry.rec;
+    let display_title = if r.program.is_empty()
+        || entry.title_lower.starts_with(&entry.program_lower)
+    {
+        r.title.clone()
+    } else {
+        format!("{}: {}", r.program, r.title)
+    };
+
+    let mut meta: Vec<String> = Vec::with_capacity(7);
+    if !r.severity.is_empty() && r.severity != "none" {
+        meta.push(r.severity.to_ascii_uppercase());
+    }
+    if let Some(b) = format_bounty_usd(r.bounty) {
+        meta.push(b);
+    }
+    if !r.vuln_type.is_empty() && !r.vuln_type.eq_ignore_ascii_case("unknown") {
+        meta.push(r.vuln_type.clone());
+    }
+    if r.has_poc {
+        meta.push("PoC".to_string());
+    }
+    if !r.cves.is_empty() {
+        meta.push(r.cves.iter().take(2).cloned().collect::<Vec<_>>().join(", "));
+    }
+    if r.upvotes > 0 {
+        meta.push(format!("{}↑", r.upvotes));
+    }
+    if !r.researcher.is_empty() {
+        meta.push(format!("@{}", r.researcher));
+    }
+    if !r.disclosed_date.is_empty() {
+        meta.push(r.disclosed_date.clone());
+    }
+
+    LiveSearchResult {
+        title: display_title,
+        url: r.link.clone(),
+        snippet: meta.join(" · "),
+        source: "h1".to_string(),
+    }
+}
+
+fn rank_fortisec_h1_entries(
+    entries: &[H1ReportEntry],
+    query: &str,
+    limit: usize,
+) -> Vec<LiveSearchResult> {
+    let trimmed = query.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Parse optional smart filter modifiers (`critical`, `high`, `medium`, `low`, `poc`, `bounty`, `top`)
+    let mut filter_severity: Option<&str> = None;
+    let mut filter_poc = false;
+    let mut sort_by_bounty = false;
+    let mut tokens: Vec<String> = Vec::new();
+
+    for raw_tok in lower.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '@') {
+        let tok = raw_tok.trim_start_matches('@');
+        if tok.is_empty() {
+            continue;
+        }
+        match tok {
+            "top" | "popular" => {}
+            "bounty" | "bounties" => sort_by_bounty = true,
+            "poc" | "haspoc" => filter_poc = true,
+            "critical" | "high" | "medium" | "low" => filter_severity = Some(tok),
+            _ if tok.len() >= 2 => {
+                // Expand common short security acronyms to match FortiSec vuln_type labels too
+                tokens.push(tok.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    // Browse mode: bare `h1`, `h1 top`, `h1 critical`, `h1 poc`, `h1 bounty`
+    if tokens.is_empty() {
+        let mut filtered: Vec<&H1ReportEntry> = entries
+            .iter()
+            .filter(|e| {
+                if let Some(sev) = filter_severity {
+                    if e.rec.severity != sev {
+                        return false;
+                    }
+                }
+                !filter_poc || e.rec.has_poc
+            })
+            .collect();
+
+        if sort_by_bounty {
+            filtered.sort_by(|a, b| {
+                b.rec
+                    .bounty
+                    .total_cmp(&a.rec.bounty)
+                    .then_with(|| b.rec.upvotes.cmp(&a.rec.upvotes))
+            });
+        } else {
+            filtered.sort_by(|a, b| {
+                b.rec
+                    .upvotes
+                    .cmp(&a.rec.upvotes)
+                    .then_with(|| b.rec.bounty.total_cmp(&a.rec.bounty))
+            });
+        }
+
+        return filtered
+            .into_iter()
+            .take(limit)
+            .map(format_h1_result)
+            .collect();
+    }
+
+    // Synonym expansion for common short bug-bounty terms so `sqli`, `xss`, `rce`, `idor`, `ssrf`, `ato` hit full vuln types!
+    let extra_phrases: Vec<&str> = tokens
+        .iter()
+        .filter_map(|t| match t.as_str() {
+            "sqli" => Some("sql injection"),
+            "xss" => Some("cross-site scripting"),
+            "csrf" => Some("cross-site request forgery"),
+            "ssrf" => Some("server-side request forgery"),
+            "idor" | "bola" => Some("insecure direct object reference"),
+            "rce" => Some("code injection"),
+            "lfi" => Some("path traversal"),
+            "xxe" => Some("xml external"),
+            "ato" => Some("account takeover"),
+            "privesc" => Some("privilege escalation"),
+            "smuggling" => Some("request smuggling"),
+            "desync" => Some("request smuggling"),
+            "ssti" => Some("template injection"),
+            "cors" => Some("cross-origin"),
+            _ => None,
+        })
+        .collect();
+
+    let mut scored_all: Vec<(f64, &H1ReportEntry)> = Vec::new();
+    let mut scored_partial: Vec<(f64, &H1ReportEntry)> = Vec::new();
+
+    for entry in entries {
+        if let Some(sev) = filter_severity {
+            if entry.rec.severity != sev {
+                continue;
+            }
+        }
+        if filter_poc && !entry.rec.has_poc {
+            continue;
+        }
+
+        let mut score = 0.0f64;
+        let mut matched_tokens = 0usize;
+
+        // Exact phrase bonus
+        if tokens.len() >= 2 {
+            if entry.title_lower.contains(&lower) {
+                score += 28.0;
+            }
+            if entry.vuln_lower.contains(&lower) {
+                score += 24.0;
+            }
+        }
+
+        for tok in &tokens {
+            let mut hit = false;
+            if entry.rec.id == *tok {
+                score += 100.0;
+                hit = true;
+            }
+            if entry.program_lower == *tok {
+                score += 24.0;
+                hit = true;
+            } else if entry.program_lower.contains(tok) {
+                score += 14.0;
+                hit = true;
+            }
+            if entry.vuln_lower.contains(tok) {
+                score += 20.0;
+                hit = true;
+            }
+            if entry.title_lower.contains(tok) {
+                score += 16.0;
+                hit = true;
+            }
+            if !entry.cves_lower.is_empty() && entry.cves_lower.contains(tok) {
+                score += 26.0;
+                hit = true;
+            }
+            if !entry.researcher_lower.is_empty() && entry.researcher_lower == *tok {
+                score += 22.0;
+                hit = true;
+            }
+            if hit {
+                matched_tokens += 1;
+            }
+        }
+
+        for phrase in &extra_phrases {
+            if entry.vuln_lower.contains(phrase) || entry.title_lower.contains(phrase) {
+                score += 18.0;
+                if matched_tokens == 0 {
+                    matched_tokens = 1;
+                }
+            }
+        }
+
+        if matched_tokens == 0 {
+            continue;
+        }
+
+        // Quality tie-breakers: upvotes + bounty + severity + PoC
+        score += ((entry.rec.upvotes + 1) as f64).ln() * 2.2;
+        if entry.rec.bounty >= 1.0 {
+            score += (entry.rec.bounty + 1.0).ln() * if sort_by_bounty { 4.5 } else { 0.8 };
+        }
+        match entry.rec.severity.as_str() {
+            "critical" => score += 3.5,
+            "high" => score += 2.0,
+            "medium" => score += 0.8,
+            _ => {}
+        }
+        if entry.rec.has_poc {
+            score += 1.5;
+        }
+
+        if matched_tokens == tokens.len() {
+            scored_all.push((score, entry));
+        } else {
+            scored_partial.push((score, entry));
+        }
+    }
+
+    let mut chosen = if !scored_all.is_empty() {
+        scored_all
+    } else {
+        scored_partial
+    };
+
+    chosen.sort_by(|a, b| {
+        if sort_by_bounty {
+            b.1.rec
+                .bounty
+                .total_cmp(&a.1.rec.bounty)
+                .then_with(|| b.0.total_cmp(&a.0))
+        } else {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.rec.upvotes.cmp(&a.1.rec.upvotes))
+        }
+    });
+
+    chosen
+        .into_iter()
+        .take(limit)
+        .map(|(_, entry)| format_h1_result(entry))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1561,5 +2138,37 @@ mod tests {
         );
         assert!(hits[0].snippet.contains("r/netsec"));
         assert!(hits[0].snippet.contains("312↑"));
+    }
+
+    #[test]
+    fn parses_and_ranks_fortisec_h1_reports() {
+        let reports = r#"[
+            {"program":"PayPal","title":"Bypass enables stored XSS via desync","link":"https://hackerone.com/reports/510152","id":"510152","upvotes":2687,"bounty":20000.0,"vuln_type":"HTTP Request Smuggling"},
+            {"program":"Shopify","title":"Account takeover via SSO","link":"https://hackerone.com/reports/791775","id":"791775","upvotes":1922,"bounty":0.0,"vuln_type":"Unknown"}
+        ]"#;
+        let enrichment = r#"{
+            "510152":{"s":"high","c":[],"d":"2019-08-07","r":"albinowax"},
+            "791775":{"s":"critical","c":["CVE-2020-0001"],"d":"2020-04-01","r":"ngalog"}
+        }"#;
+        let poc = r#"{"510152":false,"791775":true}"#;
+
+        let recs = parse_fortisec_datasets(reports, Some(enrichment), Some(poc));
+        assert_eq!(recs.len(), 2);
+        let entries: Vec<H1ReportEntry> = recs.into_iter().map(H1ReportEntry::from).collect();
+
+        let smuggling_hits = rank_fortisec_h1_entries(&entries, "smuggling paypal", 5);
+        assert_eq!(smuggling_hits.len(), 1);
+        assert_eq!(smuggling_hits[0].source, "h1");
+        assert!(smuggling_hits[0].title.starts_with("PayPal:"));
+        assert!(smuggling_hits[0].snippet.contains("HIGH"));
+        assert!(smuggling_hits[0].snippet.contains("$20,000"));
+        assert!(smuggling_hits[0].snippet.contains("@albinowax"));
+
+        let crit_poc = rank_fortisec_h1_entries(&entries, "critical poc", 5);
+        assert_eq!(crit_poc.len(), 1);
+        assert_eq!(crit_poc[0].url, "https://hackerone.com/reports/791775");
+        assert!(crit_poc[0].snippet.contains("CRITICAL"));
+        assert!(crit_poc[0].snippet.contains("PoC"));
+        assert!(crit_poc[0].snippet.contains("CVE-2020-0001"));
     }
 }

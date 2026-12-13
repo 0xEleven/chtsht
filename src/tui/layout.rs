@@ -588,6 +588,7 @@ fn render_results(
 
 fn live_source_badge(source: &str, theme: &crate::tui::theme::ThemePalette) -> (&'static str, ratatui::style::Color) {
     match source {
+        "h1" => ("h1", theme.danger),
         "Tavily" => ("Tavily", theme.accent),
         "CTFtime" => ("CTFtime", theme.warning),
         "HackMD" => ("HackMD", theme.success),
@@ -634,7 +635,7 @@ fn render_web_live(
     if app.live_results.is_empty() {
         let msg = if app.live_searching {
             format!(
-                "{} Searching Tavily, Reddit, X, 0xdf & GitHub...",
+                "{} Searching [h1], Tavily, 0xdf, Reddit, X & GitHub...",
                 spinner_char(app.spinner_tick)
             )
         } else {

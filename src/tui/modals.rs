@@ -521,7 +521,7 @@ fn render_live_search(
     frame.render_widget(Clear, area);
 
     let outer = Block::default()
-        .title(" Live Search (0xdf + Wikipedia + Google + DDG + GitHub) ")
+        .title(" Live Search ([h1] + Tavily + 0xdf + GitHub + Reddit + X + Wiki) ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(theme.border_style(true))
@@ -557,7 +557,7 @@ fn render_live_search(
     let mut offset = 0usize;
     if loading {
         let p = Paragraph::new(
-            "Querying 0xdf, Wikipedia, Google, DuckDuckGo & GitHub (fused via RRF)...",
+            "Querying [h1] HackerOne, Tavily, 0xdf, GitHub, Reddit, X & Wiki (RRF)...",
         )
         .style(Style::default().fg(theme.warning));
         frame.render_widget(p, chunks[1]);
@@ -568,7 +568,7 @@ fn render_live_search(
         frame.render_widget(p, chunks[1]);
     } else if results.is_empty() {
         let p = Paragraph::new(
-            "Type a few words (e.g. 'kerberos', 'wiki active directory', '0xdf adcs', 'sqli') and press Enter.",
+            "Type a query (e.g. 'h1 ssrf', 'h1 critical poc', 'writeup kerberos', '0xdf adcs') and press Enter.",
         )
         .style(theme.muted_style());
         frame.render_widget(p, chunks[1]);
@@ -577,10 +577,13 @@ fn render_live_search(
             .iter()
             .map(|r| {
                 let badge_color = match r.source.as_str() {
+                    "h1" => theme.danger,
                     "0xdf" => theme.success,
-                    "Wikipedia" => theme.inline_code_fg,
-                    "Google" => theme.accent,
-                    "GitHub" => theme.secondary,
+                    "HackMD" | "HackTricks" => theme.success,
+                    "GitBook" | "Wikipedia" => theme.inline_code_fg,
+                    "Tavily" | "Google" | "Dev.to" | "Blog" => theme.accent,
+                    "GitHub" | "Medium" => theme.secondary,
+                    "Reddit" | "DFIR" => theme.danger,
                     _ => theme.warning,
                 };
                 ListItem::new(vec![
@@ -943,10 +946,10 @@ fn render_help_modal(frame: &mut Frame, theme: &ThemePalette) {
         row("v", "Edit runtime variables (HOST, LHOST, USER, etc.)"),
         Line::default(),
         section("Search Operators & Live Web"),
-        row("Ctrl+G", "Dedicated live search (Tavily + Reddit + X + 0xdf + Wiki + GitHub)"),
+        row("Ctrl+G", "Dedicated live search ([h1] + Tavily + 0xdf + GitHub + Reddit + X)"),
         row("cat: / repo:", "Filter by topic or repo (e.g. cat:techniques, repo:arsenal-ng)"),
         row("year: / type:", "Filter CTF writeups (e.g. year:2024 type:pwn heap)"),
-        row("reddit/x/wiki", "Scope live search: `reddit`, `r/netsec`, `x`, `tavily`, `0xdf`"),
+        row("h1 / writeup", "Scope live search: `h1 ssrf`, `h1 critical poc`, `writeup`, `0xdf`, `reddit`, `x`"),
         row("T / S / C / w", "Cycle theme / Sync repos / Crawl feeds / Fetch URL"),
         Line::default(),
         Line::from(Span::styled(

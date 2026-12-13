@@ -54,6 +54,9 @@ fn fetch_url_inner<'a>(
         let parsed = resolve_google_news_redirect(client, &parsed).await;
 
         // 2. Specialized native fetchers (zero-boilerplate Markdown + code + file trees)
+        if let Some(page) = try_fetch_hackerone_report(client, &parsed).await {
+            return Ok(page);
+        }
         if let Some(page) = try_fetch_github(client, &parsed).await {
             return Ok(page);
         }
@@ -183,6 +186,285 @@ async fn read_bounded_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> 
 async fn read_bounded_text(response: reqwest::Response) -> Result<String> {
     let raw_bytes = read_bounded_bytes(response).await?;
     Ok(String::from_utf8_lossy(&raw_bytes).into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Native HackerOne Disclosed Report Renderer (`[h1]`)
+// ---------------------------------------------------------------------------
+
+async fn try_fetch_hackerone_report(client: &Client, url: &Url) -> Option<FetchedPage> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host != "hackerone.com" && host != "www.hackerone.com" {
+        return None;
+    }
+    let segs: Vec<&str> = url
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    if segs.len() < 2 || segs[0] != "reports" {
+        return None;
+    }
+    let report_id = segs[1].trim_end_matches(".json");
+    if report_id.is_empty() || !report_id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+
+    let json_url = format!("https://hackerone.com/reports/{report_id}.json");
+    let resp = client
+        .get(&json_url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = read_bounded_text(resp).await.ok()?;
+    render_hackerone_report_json(&body, report_id)
+}
+
+fn render_hackerone_report_json(json_str: &str, fallback_id: &str) -> Option<FetchedPage> {
+    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    let title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let id = val
+        .get("id")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| fallback_id.to_string());
+    let canonical_url = format!("https://hackerone.com/reports/{id}");
+
+    let program_name = val
+        .pointer("/team/profile/name")
+        .and_then(|v| v.as_str())
+        .or_else(|| val.pointer("/team/handle").and_then(|v| v.as_str()))
+        .unwrap_or("Unknown")
+        .trim();
+    let program_handle = val
+        .pointer("/team/handle")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let reporter = val
+        .pointer("/reporter/username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let severity_rating = val
+        .get("severity_rating")
+        .and_then(|v| v.as_str())
+        .or_else(|| val.pointer("/severity/rating").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim();
+    let cvss_score = val.pointer("/severity/score").and_then(|v| v.as_f64());
+    let weakness = val
+        .pointer("/weakness/name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let bounty = val
+        .get("formatted_bounty")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let substate = val
+        .get("readable_substate")
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("substate").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim();
+    let disclosed_date = val
+        .get("disclosed_at")
+        .and_then(|v| v.as_str())
+        .map(|s| s.get(..10).unwrap_or(s))
+        .unwrap_or("");
+    let submitted_date = val
+        .get("submitted_at")
+        .and_then(|v| v.as_str())
+        .map(|s| s.get(..10).unwrap_or(s))
+        .unwrap_or("");
+    let cves: Vec<String> = val
+        .get("cve_ids")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| c.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let display_title = format!("[h1] {program_name}: {title}");
+    let mut md = format!("# [h1] {title}\n\n> Source: {canonical_url}\n\n");
+
+    // Clean, scannable metadata table
+    md.push_str("| Field | Details |\n| --- | --- |\n");
+    if !program_handle.is_empty() && !program_handle.eq_ignore_ascii_case(program_name) {
+        md.push_str(&format!(
+            "| **Program** | {program_name} (`@{program_handle}`) |\n"
+        ));
+    } else {
+        md.push_str(&format!("| **Program** | {program_name} |\n"));
+    }
+    md.push_str(&format!("| **Report ID** | `#{id}` |\n"));
+    if !severity_rating.is_empty() && !severity_rating.eq_ignore_ascii_case("none") {
+        let sev_upper = severity_rating.to_ascii_uppercase();
+        if let Some(score) = cvss_score {
+            md.push_str(&format!("| **Severity** | **{sev_upper}** (CVSS {score:.1}) |\n"));
+        } else {
+            md.push_str(&format!("| **Severity** | **{sev_upper}** |\n"));
+        }
+    }
+    if !weakness.is_empty() {
+        md.push_str(&format!("| **Weakness** | {weakness} |\n"));
+    }
+    if !bounty.is_empty() {
+        md.push_str(&format!("| **Bounty** | **{bounty}** |\n"));
+    }
+    if !reporter.is_empty() {
+        md.push_str(&format!("| **Researcher** | `@{reporter}` |\n"));
+    }
+    if !cves.is_empty() {
+        md.push_str(&format!("| **CVEs** | `{}` |\n", cves.join("`, `")));
+    }
+    let mut timeline = Vec::new();
+    if !substate.is_empty() {
+        timeline.push(substate.to_string());
+    }
+    if !submitted_date.is_empty() {
+        timeline.push(format!("Submitted {submitted_date}"));
+    }
+    if !disclosed_date.is_empty() {
+        timeline.push(format!("Disclosed {disclosed_date}"));
+    }
+    if !timeline.is_empty() {
+        md.push_str(&format!("| **Status** | {} |\n", timeline.join(" · ")));
+    }
+    md.push('\n');
+
+    // Disclosure summaries (Team & Researcher)
+    if let Some(summaries) = val.get("summaries").and_then(|v| v.as_array()) {
+        let mut non_empty = Vec::new();
+        for s in summaries {
+            let content = s
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !content.is_empty() {
+                let cat = s
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("summary");
+                let heading = match cat {
+                    "team" => "Team Summary",
+                    "researcher" => "Researcher Summary",
+                    _ => "Summary",
+                };
+                non_empty.push((heading, content));
+            }
+        }
+        if !non_empty.is_empty() {
+            md.push_str("## Disclosure Summary\n\n");
+            for (heading, content) in non_empty {
+                md.push_str(&format!(
+                    "### {heading}\n\n{}\n\n",
+                    normalize_markdown_fences(content).trim()
+                ));
+            }
+        }
+    }
+
+    // Full Vulnerability Report body
+    if let Some(vuln_info) = val
+        .get("vulnerability_information")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        md.push_str("## Vulnerability Report\n\n");
+        md.push_str(normalize_markdown_fences(vuln_info).trim());
+        md.push_str("\n\n");
+    }
+
+    // Public Attachments (render images inline, link other artifacts)
+    if let Some(attachments) = val.get("attachments").and_then(|v| v.as_array()) {
+        let mut att_lines = Vec::new();
+        for att in attachments.iter().take(12) {
+            let fname = att
+                .get("file_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("attachment");
+            let ctype = att
+                .get("content_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let Some(exp_url) = att.get("expiring_url").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if ctype.starts_with("image/") {
+                att_lines.push(format!("![{fname}]({exp_url})"));
+            } else {
+                att_lines.push(format!("- [{fname}]({exp_url}) (`{ctype}`)"));
+            }
+        }
+        if !att_lines.is_empty() {
+            md.push_str("## Attachments\n\n");
+            md.push_str(&att_lines.join("\n\n"));
+            md.push_str("\n\n");
+        }
+    }
+
+    // Public discussion / timeline comments
+    if let Some(activities) = val.get("activities").and_then(|v| v.as_array()) {
+        let mut comments = Vec::new();
+        for act in activities.iter().take(30) {
+            let msg = act
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if msg.is_empty() {
+                continue;
+            }
+            let actor = act
+                .pointer("/actor/username")
+                .and_then(|v| v.as_str())
+                .unwrap_or("participant");
+            let date = act
+                .get("created_at")
+                .and_then(|v| v.as_str())
+                .map(|s| s.get(..10).unwrap_or(s))
+                .unwrap_or("");
+            comments.push((actor, date, msg));
+        }
+        if !comments.is_empty() {
+            md.push_str("## Public Discussion\n\n");
+            for (actor, date, msg) in comments {
+                if date.is_empty() {
+                    md.push_str(&format!("### @{actor}\n\n"));
+                } else {
+                    md.push_str(&format!("### @{actor} · {date}\n\n"));
+                }
+                md.push_str(normalize_markdown_fences(msg).trim());
+                md.push_str("\n\n");
+            }
+        }
+    }
+
+    Some(FetchedPage {
+        url: canonical_url,
+        title: display_title,
+        markdown: collapse_blank_lines(&md),
+        saved_path: None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2441,5 +2723,30 @@ mod tests {
             "## SQL Injection"
         );
         assert!(is_empty_anchor_line("[](#challenges)"));
+    }
+
+    #[test]
+    fn renders_hackerone_report_json_cleanly() {
+        let json = r###"{
+            "id": 510152,
+            "title": "Bypass enables stored XSS",
+            "severity_rating": "high",
+            "severity": {"score": 8.7},
+            "weakness": {"name": "HTTP Request Smuggling"},
+            "formatted_bounty": "$20,000",
+            "readable_substate": "Resolved",
+            "disclosed_at": "2019-08-07T21:55:24.339Z",
+            "reporter": {"username": "albinowax"},
+            "team": {"handle": "paypal", "profile": {"name": "PayPal"}},
+            "summaries": [{"category": "team", "content": "Request smuggling cached redirect."}],
+            "vulnerability_information": "## Steps\nSend smuggling payload."
+        }"###;
+        let page = render_hackerone_report_json(json, "510152").expect("h1 render");
+        assert!(page.title.contains("[h1] PayPal:"));
+        assert!(page.markdown.contains("| **Bounty** | **$20,000** |"));
+        assert!(page.markdown.contains("| **Severity** | **HIGH** (CVSS 8.7) |"));
+        assert!(page.markdown.contains("HTTP Request Smuggling"));
+        assert!(page.markdown.contains("## Disclosure Summary"));
+        assert!(page.markdown.contains("## Vulnerability Report"));
     }
 }

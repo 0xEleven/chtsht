@@ -3401,6 +3401,8 @@ fn should_fetch_link_in_app(raw_url: &str, current_source_url: Option<&str>) -> 
         }
     }
     let known_hosts = [
+        "hackerone.com",
+        "reports.fortisec.co.uk",
         "github.com",
         "raw.githubusercontent.com",
         "gist.github.com",
