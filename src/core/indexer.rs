@@ -436,6 +436,76 @@ pub fn get_document_by_id(conn: &Connection, id: i64) -> Result<Option<Document>
     Ok(doc)
 }
 
+/// Look up an indexed document by exact filepath or repo-relative suffix (for clickable Markdown links).
+pub fn find_document_by_path(
+    conn: &Connection,
+    repo: &str,
+    exact_candidates: &[String],
+    suffix_candidates: &[String],
+) -> Result<Option<Document>> {
+    for path in exact_candidates {
+        let doc = conn
+            .query_row(
+                r#"
+                SELECT id, filepath, repo, category, title, sha256, normalized, updated_at
+                FROM documents
+                WHERE filepath = ?1
+                LIMIT 1
+                "#,
+                params![path],
+                |row| {
+                    Ok(Document {
+                        id: row.get(0)?,
+                        filepath: row.get(1)?,
+                        repo: row.get(2)?,
+                        category: row.get(3)?,
+                        title: row.get(4)?,
+                        sha256: row.get(5)?,
+                        normalized: row.get(6)?,
+                        updated_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        if doc.is_some() {
+            return Ok(doc);
+        }
+    }
+
+    for suffix in suffix_candidates {
+        let like_pat = format!("%/{suffix}");
+        let doc = conn
+            .query_row(
+                r#"
+                SELECT id, filepath, repo, category, title, sha256, normalized, updated_at
+                FROM documents
+                WHERE repo = ?1 AND lower(filepath) LIKE lower(?2)
+                ORDER BY length(filepath) ASC
+                LIMIT 1
+                "#,
+                params![repo, like_pat],
+                |row| {
+                    Ok(Document {
+                        id: row.get(0)?,
+                        filepath: row.get(1)?,
+                        repo: row.get(2)?,
+                        category: row.get(3)?,
+                        title: row.get(4)?,
+                        sha256: row.get(5)?,
+                        normalized: row.get(6)?,
+                        updated_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        if doc.is_some() {
+            return Ok(doc);
+        }
+    }
+
+    Ok(None)
+}
+
 /// Return distinct categories with document counts.
 pub fn list_categories(conn: &Connection) -> Result<Vec<(String, usize)>> {
     let mut stmt = conn.prepare(

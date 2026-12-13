@@ -38,11 +38,12 @@ struct ZeroXdfEntry {
 static ZEROXDF_INDEX: OnceCell<Vec<ZeroXdfEntry>> = OnceCell::const_new();
 
 /// Perform on-demand real-time search across Tavily (when configured via `TAVILY_API_KEY` or
-/// `~/.config/chtsht/secrets.toml`), 0xdf (HTB writeups + cheatsheets), Wikipedia, Google,
-/// DuckDuckGo HTML, and GitHub repositories — fused via Reciprocal Rank Fusion (RRF)
-/// with an LRU query cache.
+/// `~/.config/chtsht/secrets.toml`), Reddit, X/Twitter, 0xdf (HTB writeups + cheatsheets),
+/// Wikipedia, Google, DuckDuckGo HTML, and GitHub repositories — fused via Reciprocal Rank
+/// Fusion (RRF) with an LRU query cache.
 ///
-/// Prefix a query with `tavily `, `0xdf `, or `wiki ` to restrict live search to that source.
+/// Prefix a query with `tavily `, `reddit `, `r/<sub> `, `x `, `0xdf `, or `wiki ` to scope
+/// live search to that source.
 pub async fn live_web_search(
     client: &Client,
     query: &str,
@@ -59,6 +60,24 @@ pub async fn live_web_search(
         if let Some((_, cached)) = cache.iter().find(|(k, _)| k == &cache_key) {
             return Ok(cached.clone());
         }
+    }
+
+    if let Some((subreddit, rest)) = strip_reddit_prefix(trimmed) {
+        if rest.is_empty() {
+            return Ok(Vec::new());
+        }
+        let res = search_reddit(client, rest, subreddit, limit).await?;
+        cache_live_results(cache_key, &res).await;
+        return Ok(res);
+    }
+
+    if let Some(rest) = strip_x_prefix(trimmed) {
+        if rest.is_empty() {
+            return Ok(Vec::new());
+        }
+        let res = search_x(client, rest, limit).await?;
+        cache_live_results(cache_key, &res).await;
+        return Ok(res);
     }
 
     if let Some(rest) = strip_tavily_prefix(trimmed) {
@@ -89,14 +108,23 @@ pub async fn live_web_search(
     }
 
     let oxdf_limit = (limit / 2).clamp(4, 8);
-    let (tavily_res, oxdf_res, wiki_res, google_res, ddg_res, gh_res) = tokio::join!(
-        search_tavily(client, trimmed, limit.min(8)),
-        search_0xdf(client, trimmed, oxdf_limit),
-        search_wikipedia(client, trimmed, limit.min(6)),
-        search_google(client, trimmed, limit.min(6)),
-        search_duckduckgo_html(client, trimmed, limit),
-        search_github_repos(client, trimmed, limit.min(6))
-    );
+    let (tavily_res, reddit_direct_res, social_tavily_res, oxdf_res, wiki_res, google_res, ddg_res, gh_res) =
+        tokio::join!(
+            search_tavily(client, trimmed, limit.min(8)),
+            search_reddit_json(client, trimmed, None, limit.min(5)),
+            search_tavily_domains(
+                client,
+                trimmed,
+                &["reddit.com", "x.com", "twitter.com"],
+                "Social",
+                limit.min(6),
+            ),
+            search_0xdf(client, trimmed, oxdf_limit),
+            search_wikipedia(client, trimmed, limit.min(6)),
+            search_google(client, trimmed, limit.min(6)),
+            search_duckduckgo_html(client, trimmed, limit),
+            search_github_repos(client, trimmed, limit.min(6))
+        );
 
     let tavily_items = match tavily_res {
         Ok(items) => items,
@@ -105,6 +133,28 @@ pub async fn live_web_search(
             Vec::new()
         }
     };
+    let mut reddit_items = match reddit_direct_res {
+        Ok(items) => items,
+        Err(err) => {
+            debug!(error = %err, "Reddit JSON live search failed");
+            Vec::new()
+        }
+    };
+    let mut x_items = Vec::new();
+    match social_tavily_res {
+        Ok(items) => {
+            for item in items {
+                match item.source.as_str() {
+                    "X" => x_items.push(item),
+                    "Reddit" => reddit_items.push(item),
+                    _ => {}
+                }
+            }
+        }
+        Err(err) => {
+            debug!(error = %err, "Tavily social (Reddit/X) live search failed");
+        }
+    }
     let oxdf_items = match oxdf_res {
         Ok(items) => items,
         Err(err) => {
@@ -143,6 +193,8 @@ pub async fn live_web_search(
 
     let combined = fuse_live_results_rrf(
         tavily_items,
+        reddit_items,
+        x_items,
         oxdf_items,
         wiki_items,
         google_items,
@@ -152,6 +204,35 @@ pub async fn live_web_search(
     );
     cache_live_results(cache_key, &combined).await;
     Ok(combined)
+}
+
+fn strip_reddit_prefix(query: &str) -> Option<(Option<&str>, &str)> {
+    let lower = query.to_ascii_lowercase();
+    if lower.starts_with("reddit ") || lower.starts_with("reddit:") {
+        return Some((None, query[7..].trim()));
+    }
+    if lower.starts_with("r/") {
+        let rest = &query[2..];
+        let (sub, q) = rest
+            .split_once(char::is_whitespace)
+            .map(|(s, q)| (s.trim(), q.trim()))
+            .unwrap_or((rest.trim(), ""));
+        if !sub.is_empty() && sub.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Some((Some(sub), q));
+        }
+    }
+    None
+}
+
+fn strip_x_prefix(query: &str) -> Option<&str> {
+    let lower = query.to_ascii_lowercase();
+    if lower.starts_with("x ") || lower.starts_with("x:") {
+        Some(query[2..].trim())
+    } else if lower.starts_with("twitter ") || lower.starts_with("twitter:") {
+        Some(query[8..].trim())
+    } else {
+        None
+    }
 }
 
 fn strip_tavily_prefix(query: &str) -> Option<&str> {
@@ -191,8 +272,11 @@ async fn cache_live_results(key: String, results: &[LiveSearchResult]) {
 }
 
 /// Fuse multi-engine web results with Reciprocal Rank Fusion (RRF, k=60) + domain authority boost.
+#[allow(clippy::too_many_arguments)]
 fn fuse_live_results_rrf(
     tavily: Vec<LiveSearchResult>,
+    reddit: Vec<LiveSearchResult>,
+    x_posts: Vec<LiveSearchResult>,
     oxdf: Vec<LiveSearchResult>,
     wiki: Vec<LiveSearchResult>,
     google: Vec<LiveSearchResult>,
@@ -201,6 +285,8 @@ fn fuse_live_results_rrf(
     limit: usize,
 ) -> Vec<LiveSearchResult> {
     let tavily_keys: Vec<String> = tavily.iter().map(|r| canonical_url_key(&r.url)).collect();
+    let reddit_keys: Vec<String> = reddit.iter().map(|r| canonical_url_key(&r.url)).collect();
+    let x_keys: Vec<String> = x_posts.iter().map(|r| canonical_url_key(&r.url)).collect();
     let oxdf_keys: Vec<String> = oxdf.iter().map(|r| canonical_url_key(&r.url)).collect();
     let wiki_keys: Vec<String> = wiki.iter().map(|r| canonical_url_key(&r.url)).collect();
     let google_keys: Vec<String> = google.iter().map(|r| canonical_url_key(&r.url)).collect();
@@ -210,15 +296,19 @@ fn fuse_live_results_rrf(
     let fused = rrf_scores(&[
         (&tavily_keys, 1.55),
         (&oxdf_keys, 1.50),
-        (&wiki_keys, 1.40),
-        (&ddg_keys, 1.30),
-        (&google_keys, 1.20),
+        (&reddit_keys, 1.45),
+        (&x_keys, 1.40),
+        (&wiki_keys, 1.35),
+        (&ddg_keys, 1.25),
+        (&google_keys, 1.15),
         (&gh_keys, 1.05),
     ]);
 
     let mut by_key: HashMap<String, LiveSearchResult> = HashMap::new();
-    for item in tavily
+    for item in reddit
         .into_iter()
+        .chain(x_posts)
+        .chain(tavily)
         .chain(oxdf)
         .chain(wiki)
         .chain(ddg)
@@ -249,6 +339,8 @@ struct TavilySearchRequest<'a> {
     topic: &'static str,
     max_results: usize,
     include_answer: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    include_domains: Vec<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -280,11 +372,41 @@ fn resolve_tavily_key() -> Option<String> {
         .map(|(key, _)| key)
 }
 
+/// Tag results from `reddit.com` as `Reddit` and `x.com`/`twitter.com` as `X`.
+fn classify_live_source(url_str: &str, default_source: &str) -> String {
+    if let Ok(parsed) = Url::parse(url_str) {
+        if let Some(host) = parsed.host_str() {
+            let h = host.to_ascii_lowercase();
+            if h == "reddit.com" || h.ends_with(".reddit.com") {
+                return "Reddit".to_string();
+            }
+            if h == "x.com"
+                || h.ends_with(".x.com")
+                || h == "twitter.com"
+                || h.ends_with(".twitter.com")
+            {
+                return "X".to_string();
+            }
+        }
+    }
+    default_source.to_string()
+}
+
 /// Query Tavily Search REST API (`POST https://api.tavily.com/search`) when `TAVILY_API_KEY`
 /// or `~/.config/chtsht/secrets.toml` (`tavily_api_key`) is configured.
 async fn search_tavily(
     client: &Client,
     query: &str,
+    limit: usize,
+) -> Result<Vec<LiveSearchResult>> {
+    search_tavily_domains(client, query, &[], "Tavily", limit).await
+}
+
+async fn search_tavily_domains(
+    client: &Client,
+    query: &str,
+    domains: &[&str],
+    default_source: &str,
     limit: usize,
 ) -> Result<Vec<LiveSearchResult>> {
     let Some(api_key) = resolve_tavily_key() else {
@@ -297,6 +419,7 @@ async fn search_tavily(
         topic: "general",
         max_results: limit.clamp(1, 10),
         include_answer: false,
+        include_domains: domains.to_vec(),
     };
     let body = serde_json::to_string(&payload)?;
 
@@ -313,10 +436,14 @@ async fn search_tavily(
         .text()
         .await?;
 
-    Ok(parse_tavily_json(&text, limit))
+    Ok(parse_tavily_json(&text, default_source, limit))
 }
 
-fn parse_tavily_json(json_str: &str, limit: usize) -> Vec<LiveSearchResult> {
+fn parse_tavily_json(
+    json_str: &str,
+    default_source: &str,
+    limit: usize,
+) -> Vec<LiveSearchResult> {
     let Ok(parsed) = serde_json::from_str::<TavilySearchResponse>(json_str) else {
         return Vec::new();
     };
@@ -339,15 +466,156 @@ fn parse_tavily_json(json_str: &str, limit: usize) -> Vec<LiveSearchResult> {
                 .chars()
                 .take(220)
                 .collect();
+            let source = classify_live_source(&url, default_source);
             Some(LiveSearchResult {
                 title: display_title,
                 url,
                 snippet,
-                source: "Tavily".to_string(),
+                source,
             })
         })
         .take(limit)
         .collect()
+}
+
+#[derive(Debug, Deserialize)]
+struct RedditSearchEnvelope {
+    data: Option<RedditListingData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RedditListingData {
+    #[serde(default)]
+    children: Vec<RedditChild>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RedditChild {
+    data: RedditPostData,
+}
+
+#[derive(Debug, Deserialize)]
+struct RedditPostData {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    permalink: String,
+    #[serde(default)]
+    selftext: String,
+    #[serde(default)]
+    subreddit_name_prefixed: String,
+    #[serde(default)]
+    score: i64,
+    #[serde(default)]
+    num_comments: i64,
+}
+
+/// Search Reddit via direct JSON API first, falling back to Tavily (`reddit.com`) if rate-limited.
+async fn search_reddit(
+    client: &Client,
+    query: &str,
+    subreddit: Option<&str>,
+    limit: usize,
+) -> Result<Vec<LiveSearchResult>> {
+    if let Ok(direct) = search_reddit_json(client, query, subreddit, limit).await {
+        if !direct.is_empty() {
+            return Ok(direct);
+        }
+    }
+    let scoped_query = match subreddit {
+        Some(sub) => format!("site:reddit.com/r/{sub} {query}"),
+        None => query.to_string(),
+    };
+    search_tavily_domains(client, &scoped_query, &["reddit.com"], "Reddit", limit).await
+}
+
+async fn search_reddit_json(
+    client: &Client,
+    query: &str,
+    subreddit: Option<&str>,
+    limit: usize,
+) -> Result<Vec<LiveSearchResult>> {
+    let base = match subreddit {
+        Some(sub) => format!("https://www.reddit.com/r/{sub}/search.json"),
+        None => "https://www.reddit.com/search.json".to_string(),
+    };
+    let mut url = Url::parse(&base)?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("q", query);
+        pairs.append_pair("sort", "relevance");
+        pairs.append_pair("limit", &limit.clamp(1, 15).to_string());
+        pairs.append_pair("raw_json", "1");
+        if subreddit.is_some() {
+            pairs.append_pair("restrict_sr", "1");
+        }
+    }
+
+    let text = client
+        .get(url)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+
+    Ok(parse_reddit_json(&text, limit))
+}
+
+fn parse_reddit_json(json_str: &str, limit: usize) -> Vec<LiveSearchResult> {
+    let Ok(parsed) = serde_json::from_str::<RedditSearchEnvelope>(json_str) else {
+        return Vec::new();
+    };
+    let Some(listing) = parsed.data else {
+        return Vec::new();
+    };
+
+    listing
+        .children
+        .into_iter()
+        .filter_map(|child| {
+            let p = child.data;
+            if p.title.trim().is_empty() || p.permalink.trim().is_empty() {
+                return None;
+            }
+            let url = if p.permalink.starts_with("http") {
+                p.permalink
+            } else {
+                format!("https://www.reddit.com{}", p.permalink)
+            };
+            let meta = format!(
+                "{} · {}↑ · {} comments",
+                p.subreddit_name_prefixed, p.score, p.num_comments
+            );
+            let body: String = p
+                .selftext
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(160)
+                .collect();
+            let snippet = if body.is_empty() {
+                meta
+            } else {
+                format!("{meta} — {body}")
+            };
+            Some(LiveSearchResult {
+                title: p.title.trim().to_string(),
+                url,
+                snippet,
+                source: "Reddit".to_string(),
+            })
+        })
+        .take(limit)
+        .collect()
+}
+
+/// Search X / Twitter posts via Tavily domain-scoped index (`x.com`, `twitter.com`).
+async fn search_x(client: &Client, query: &str, limit: usize) -> Result<Vec<LiveSearchResult>> {
+    search_tavily_domains(client, query, &["x.com", "twitter.com"], "X", limit).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1052,11 +1320,26 @@ mod tests {
 
     #[test]
     fn parses_tavily_search_json() {
-        let json = r#"{"query":"kerberoasting","results":[{"title":"Kerberoasting - HackTricks","url":"https://book.hacktricks.wiki/en/windows-hardening/active-directory-methodology/kerberoast.html","content":"Kerberoasting abuses TGS tickets encrypted with service account NTLM hashes.","score":0.95}]}"#;
-        let hits = parse_tavily_json(json, 5);
-        assert_eq!(hits.len(), 1);
+        let json = r#"{"query":"kerberoasting","results":[{"title":"Kerberoasting - HackTricks","url":"https://book.hacktricks.wiki/en/windows-hardening/active-directory-methodology/kerberoast.html","content":"Kerberoasting abuses TGS tickets encrypted with service account NTLM hashes.","score":0.95},{"title":"ADCS Thread","url":"https://x.com/researcher/status/12345","content":"New ESC15 technique details.","score":0.88}]}"#;
+        let hits = parse_tavily_json(json, "Tavily", 5);
+        assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].source, "Tavily");
         assert_eq!(hits[0].title, "Kerberoasting - HackTricks");
         assert!(hits[0].snippet.contains("TGS tickets"));
+        assert_eq!(hits[1].source, "X");
+    }
+
+    #[test]
+    fn parses_reddit_search_json() {
+        let json = r#"{"data":{"children":[{"data":{"title":"Bypassing AMSI in 2026","permalink":"/r/netsec/comments/abc123/bypassing_amsi/","selftext":"Deep dive into CLR patching.","subreddit_name_prefixed":"r/netsec","score":312,"num_comments":45}}]}}"#;
+        let hits = parse_reddit_json(json, 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source, "Reddit");
+        assert_eq!(
+            hits[0].url,
+            "https://www.reddit.com/r/netsec/comments/abc123/bypassing_amsi/"
+        );
+        assert!(hits[0].snippet.contains("r/netsec"));
+        assert!(hits[0].snippet.contains("312↑"));
     }
 }

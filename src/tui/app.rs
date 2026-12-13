@@ -4,8 +4,8 @@ use crate::core::crawler::crawl_feeds;
 use crate::core::extractor::{extract_code_blocks, inject_variables};
 use crate::core::fetcher::{build_http_client, fetch_url, save_fetched_page};
 use crate::core::indexer::{
-    count_documents, get_document_by_id, list_bookmarks, list_categories, open_db, reindex_all,
-    toggle_bookmark,
+    count_documents, find_document_by_path, get_document_by_id, list_bookmarks, list_categories,
+    open_db, reindex_all, toggle_bookmark,
 };
 use crate::core::live_search::live_web_search;
 use crate::core::models::{Document, FetchedPage, LiveSearchResult, SearchHit, SyncEvent};
@@ -21,8 +21,8 @@ use crate::tui::images::{
 use crate::tui::layout::draw;
 use crate::tui::modals::{ActiveModal, VarEditState};
 use crate::tui::renderer::{
-    MarkdownRenderer, RenderedCodeBlock, RenderedHeading, RenderedImage, RenderedLink,
-    INLINE_IMAGE_ROWS,
+    find_heading_for_anchor, LinkKind, MarkdownRenderer, RenderedCodeBlock, RenderedHeading,
+    RenderedImage, RenderedLink, INLINE_IMAGE_ROWS,
 };
 use crate::tui::theme::{ThemeKind, ThemePalette};
 use crossterm::event::{
@@ -266,6 +266,7 @@ pub struct AppState {
     pub last_reader_width: usize,
     pub reader_scroll: u16,
     pub reader_fullscreen: bool,
+    pub pending_anchor: Option<(String, String)>,
 
     pub in_doc_find_active: bool,
     pub in_doc_find_query: String,
@@ -419,6 +420,7 @@ pub async fn run_tui(
         last_reader_width: reader_wrap_w,
         reader_scroll: 0,
         reader_fullscreen: false,
+        pending_anchor: None,
         in_doc_find_active: false,
         in_doc_find_query: String::new(),
         find_matches: Vec::new(),
@@ -444,12 +446,16 @@ pub async fn run_tui(
 
     let mut term_events = EventStream::new();
     let mut anim_tick = tokio::time::interval(Duration::from_millis(85));
+    let mut needs_redraw = true;
 
     loop {
-        terminal.draw(|frame| draw(frame, &app))?;
-        app.sync_reader_wrap_width();
-        app.prefetch_visible_images();
-        app.drain_pending_image_encodes();
+        if needs_redraw {
+            terminal.draw(|frame| draw(frame, &app))?;
+            app.sync_reader_wrap_width();
+            app.prefetch_visible_images();
+            app.drain_pending_image_encodes();
+            needs_redraw = false;
+        }
 
         if app.should_quit {
             break;
@@ -457,19 +463,33 @@ pub async fn run_tui(
 
         tokio::select! {
             _ = anim_tick.tick() => {
-                app.on_tick();
+                if app.on_tick() {
+                    needs_redraw = true;
+                }
             }
             maybe_event = term_events.next() => {
                 match maybe_event {
                     Some(Ok(Event::Key(key))) => {
                         if key.kind == KeyEventKind::Press {
                             app.handle_key(key);
+                            needs_redraw = true;
                         }
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
-                        app.handle_mouse(mouse);
+                        let actionable = matches!(
+                            mouse.kind,
+                            MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+                                | MouseEventKind::ScrollDown
+                                | MouseEventKind::ScrollUp
+                        );
+                        if actionable {
+                            app.handle_mouse(mouse);
+                            needs_redraw = true;
+                        }
                     }
-                    Some(Ok(Event::Resize(_, _))) => {}
+                    Some(Ok(Event::Resize(_, _))) => {
+                        needs_redraw = true;
+                    }
                     Some(Err(_)) | None => break,
                     _ => {}
                 }
@@ -477,6 +497,7 @@ pub async fn run_tui(
             maybe_msg = rx.recv() => {
                 if let Some(msg) = maybe_msg {
                     app.reduce(msg);
+                    needs_redraw = true;
                 }
             }
         }
@@ -497,13 +518,30 @@ impl AppState {
         out
     }
 
-    fn on_tick(&mut self) {
-        self.spinner_tick = self.spinner_tick.wrapping_add(1);
+    fn is_animating(&self) -> bool {
+        self.screen == ScreenMode::Loading
+            || self.bg_sync_running
+            || self.live_searching
+            || matches!(
+                self.modal,
+                ActiveModal::UrlFetch { loading: true, .. }
+                    | ActiveModal::LiveSearch { loading: true, .. }
+                    | ActiveModal::SyncStatus { running: true, .. }
+            )
+    }
+
+    /// Returns `true` if UI state visually changed and requires a redraw (avoids idle repaints).
+    fn on_tick(&mut self) -> bool {
+        let mut changed = self.is_animating();
+        if changed {
+            self.spinner_tick = self.spinner_tick.wrapping_add(1);
+        }
 
         // Smoothly reveal the Google-style Home screen once stats load (~680ms minimum animation)
         if self.screen == ScreenMode::Loading && self.stats_loaded && self.spinner_tick >= 8 {
             self.screen = ScreenMode::Home;
             self.focus = FocusPane::Search;
+            changed = true;
         }
 
         // Fire debounced real-time live web search 350ms after the user pauses typing
@@ -513,9 +551,12 @@ impl AppState {
                 let trimmed = self.query.trim().to_string();
                 if trimmed.len() >= 2 && self.screen == ScreenMode::Workspace {
                     self.spawn_inline_live_search(trimmed);
+                    changed = true;
                 }
             }
         }
+
+        changed
     }
 
     fn schedule_inline_live_search(&mut self) {
@@ -596,6 +637,13 @@ impl AppState {
                 self.active_doc = Some(doc);
                 self.reader_scroll = 0;
                 self.apply_rendered_markdown(&normalized);
+                if let Some((anchor, label)) = self.pending_anchor.take() {
+                    if let Some(h) = find_heading_for_anchor(&self.rendered_headings, &anchor, &label)
+                    {
+                        self.reader_scroll = h.line.min(u16::MAX as usize) as u16;
+                        self.status_message = format!("Jumped to: {}", h.text);
+                    }
+                }
             }
             AppMessage::LiveSearchCompleted(res) => {
                 if let ActiveModal::LiveSearch {
@@ -1001,10 +1049,95 @@ impl AppState {
     }
 
     fn open_references_modal(&mut self) {
+        let external_links: Vec<RenderedLink> = self
+            .rendered_links
+            .iter()
+            .filter(|l| l.kind == LinkKind::External)
+            .cloned()
+            .collect();
         self.modal = ActiveModal::References {
-            links: self.rendered_links.clone(),
+            links: external_links,
             selected: 0,
         };
+    }
+
+    fn activate_reader_link(&mut self, link: RenderedLink) {
+        match link.kind {
+            LinkKind::External => match open_url_in_browser(&link.url) {
+                Ok(()) => {
+                    self.status_message = format!("Opened: {}", link.url);
+                }
+                Err(err) => {
+                    self.status_message = format!("Open error: {err}");
+                }
+            },
+            LinkKind::Anchor => {
+                if let Some(h) =
+                    find_heading_for_anchor(&self.rendered_headings, &link.url, &link.label)
+                {
+                    self.reader_scroll = h.line.min(u16::MAX as usize) as u16;
+                    self.status_message = format!("Jumped to: {}", h.text);
+                } else {
+                    self.status_message = format!("Section not found: {}", link.label);
+                }
+            }
+            LinkKind::RelativeDoc => {
+                let (raw_path, anchor_opt) = match link.url.split_once('#') {
+                    Some((p, a)) => (p.trim(), Some(format!("#{a}"))),
+                    None => (link.url.trim(), None),
+                };
+
+                // If active document is a crawled/fetched web page, resolve relative link against its web URL
+                let ctx = self.active_image_context();
+                if let Some(base_str) = ctx.page_source_url.as_deref() {
+                    if let Ok(base) = url::Url::parse(base_str) {
+                        if let Ok(joined) = base.join(&link.url) {
+                            let target_url = joined.to_string();
+                            self.status_message = format!("Fetching & indexing {target_url}...");
+                            self.spawn_fetch_url(target_url, true);
+                            return;
+                        }
+                    }
+                }
+
+                let Some(doc) = self.active_doc.clone() else {
+                    return;
+                };
+
+                let (exact_cands, suffix_cands) =
+                    build_relative_doc_candidates(&doc.filepath, ctx.repo_dir.as_deref(), raw_path);
+                let db_path = self.paths.db_path.clone();
+                let repo = doc.repo.clone();
+                let link_label = link.label.clone();
+
+                match open_db(&db_path)
+                    .and_then(|conn| find_document_by_path(&conn, &repo, &exact_cands, &suffix_cands))
+                {
+                    Ok(Some(target_doc)) => {
+                        self.pending_anchor = anchor_opt.map(|a| (a, link_label));
+                        let title = target_doc.title.clone();
+                        self.reduce(AppMessage::DocumentLoaded(target_doc));
+                        if self.status_message.is_empty() {
+                            self.status_message = format!("Opened guide: {title}");
+                        }
+                    }
+                    _ => {
+                        // Fallback: maybe the link label matches a heading inside this doc
+                        if let Some(h) = find_heading_for_anchor(
+                            &self.rendered_headings,
+                            anchor_opt.as_deref().unwrap_or(raw_path),
+                            &link.label,
+                        ) {
+                            self.reader_scroll = h.line.min(u16::MAX as usize) as u16;
+                            self.status_message = format!("Jumped to: {}", h.text);
+                        } else {
+                            self.status_message =
+                                format!("Linked page not indexed locally: {}", link.url);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn open_outline_modal(&mut self) {
@@ -1194,21 +1327,14 @@ impl AppState {
                 let inner_y = row.saturating_sub(regions.reader_text.y) as usize;
                 let doc_line = self.reader_scroll as usize + inner_y;
 
-                // 1. Exact visual-line hit test for clickable references
+                // 1. Exact visual-line hit test for clickable TOC anchors, relative guides & web links
                 if let Some(link) = self
                     .rendered_links
                     .iter()
                     .find(|l| l.line == doc_line)
                     .cloned()
                 {
-                    match open_url_in_browser(&link.url) {
-                        Ok(()) => {
-                            self.status_message = format!("Opened: {}", link.url);
-                        }
-                        Err(err) => {
-                            self.status_message = format!("Open error: {err}");
-                        }
-                    }
+                    self.activate_reader_link(link);
                     return;
                 }
 
@@ -1260,7 +1386,7 @@ impl AppState {
             if let Some(link) = self
                 .rendered_links
                 .iter()
-                .find(|l| l.line == doc_line)
+                .find(|l| l.line == doc_line && l.kind == LinkKind::External)
                 .cloned()
             {
                 self.status_message = format!("Fetching & indexing {}...", link.url);
@@ -2932,6 +3058,89 @@ fn open_url_in_browser(raw_url: &str) -> std::io::Result<()> {
         .stderr(Stdio::null())
         .spawn()?;
     Ok(())
+}
+
+/// Build exact filepath candidates and repo-relative suffix candidates for clickable relative
+/// Markdown links (handles `%20`, `../`, trailing slashes, missing `.md`, and `README.md`).
+fn build_relative_doc_candidates(
+    doc_filepath: &str,
+    repo_dir: Option<&std::path::Path>,
+    raw_rel: &str,
+) -> (Vec<String>, Vec<String>) {
+    use std::path::{Component, Path, PathBuf};
+
+    let decoded = raw_rel
+        .replace("%20", " ")
+        .replace("%28", "(")
+        .replace("%29", ")")
+        .replace('\\', "/");
+    let clean = decoded.trim().trim_end_matches('/');
+    if clean.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let normalize_abs = |base: &Path, rel: &str| -> PathBuf {
+        let mut stack = PathBuf::new();
+        for comp in base.join(rel).components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    stack.pop();
+                }
+                other => stack.push(other.as_os_str()),
+            }
+        }
+        stack
+    };
+
+    let mut exact = Vec::new();
+    let mut push_variants = |p: PathBuf| {
+        let s = p.to_string_lossy().into_owned();
+        if !exact.contains(&s) {
+            exact.push(s.clone());
+        }
+        if !s.ends_with(".md") {
+            let md = format!("{s}.md");
+            if !exact.contains(&md) {
+                exact.push(md);
+            }
+            let readme = format!("{s}/README.md");
+            if !exact.contains(&readme) {
+                exact.push(readme);
+            }
+            let index_md = format!("{s}/index.md");
+            if !exact.contains(&index_md) {
+                exact.push(index_md);
+            }
+        }
+    };
+
+    if let Some(root_rel) = clean.strip_prefix('/') {
+        if let Some(rd) = repo_dir {
+            push_variants(normalize_abs(rd, root_rel));
+            for prefix in ["src", "docs", "docs/src"] {
+                push_variants(normalize_abs(&rd.join(prefix), root_rel));
+            }
+        }
+    } else if let Some(parent) = Path::new(doc_filepath).parent() {
+        push_variants(normalize_abs(parent, clean.trim_start_matches("./")));
+    }
+
+    let suffix_clean = clean
+        .trim_start_matches("./")
+        .trim_start_matches("../")
+        .trim_start_matches('/')
+        .to_string();
+    let mut suffixes = Vec::new();
+    if !suffix_clean.is_empty() {
+        suffixes.push(suffix_clean.clone());
+        if !suffix_clean.ends_with(".md") {
+            suffixes.push(format!("{suffix_clean}.md"));
+            suffixes.push(format!("{suffix_clean}/README.md"));
+        }
+    }
+
+    (exact, suffixes)
 }
 
 /// Produce a collision-free cache key for an image reference within a document context.

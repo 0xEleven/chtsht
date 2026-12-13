@@ -278,8 +278,9 @@ impl ImageManager {
         }
     }
 
-    /// Render an inline image into `area` with **zero blocking on the UI thread**.
-    /// Any missing resize or scroll-clip encoding is queued for background execution.
+    /// Render an inline image into `area` with **zero blocking and zero scroll flicker**.
+    /// Native pixel protocols (Kitty/Sixel/iTerm2) only blit when the image slot is fully inside
+    /// the viewport so scrolling never churns image IDs or flashes dimmed/blank frames.
     pub fn render_inline(
         &mut self,
         frame: &mut Frame,
@@ -313,7 +314,7 @@ impl ImageManager {
                     drawn = true;
                 }
             }
-            // If viewport width changed (e.g. Zen Focus toggle / window resize), re-encode off-thread
+            // Only re-encode when the pane width actually changed (e.g. resize / Zen toggle)
             if inline_size.0.abs_diff(area.width) >= 4 || inline_size.1 != area.height || !drawn {
                 let raw_clone = Arc::clone(raw);
                 self.queue_encode(
@@ -328,6 +329,14 @@ impl ImageManager {
             return drawn;
         }
 
+        // For pixel protocols (Kitty/Sixel/iTerm2), avoid re-transmitting new cropped image IDs
+        // on every scroll row (which causes dimming/flashing). Return false so the caller renders
+        // a steady, flicker-free framed placeholder until the image scrolls cleanly into view.
+        if self.is_high_res() {
+            return false;
+        }
+
+        // For pure Unicode Halfblocks (ordinary text cells), cropped rendering is flicker-free.
         let visible_rows = total_rows
             .saturating_sub(clip_top_rows)
             .saturating_sub(clip_bottom_rows);
@@ -343,7 +352,6 @@ impl ImageManager {
             }
         }
 
-        // Queue background crop+encode (never block scrolling on the UI thread!)
         let raw_clone = Arc::clone(raw);
         self.queue_encode(
             key,

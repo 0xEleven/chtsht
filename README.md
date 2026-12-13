@@ -10,12 +10,12 @@ A fast, calm, offline-first CLI & TUI cybersecurity knowledge engine, technique 
   - **Commands & Living-off-the-Land:** `arsenal-ng` (254 tools / 3,000+ commands with `{{arg|default}}` auto-fill), GTFOBins, LOLBAS, LOOBins, LOLDrivers, HijackLibs, WADComs.
   - **CTF & Learning Platforms:** `ctfsearch.com` dataset (`year:` / `type:` filtering across 25,000+ CTFtime writeups), CryptoHack CryptoBook, pwn.college Dojos, CTF-Wiki, Nightmare, how2heap, Crypton, 0xdf cheatsheets & HTB writeups.
   - **Developer & CLI Docs:** Devhints, Pure Bash Bible, tldr-pages, cheat/cheatsheets, The Book of Secret Knowledge.
-- **Real-Time Live Web Search + Auto-Indexing:** Debounced live queries across **Tavily** (optional full-web AI search via `TAVILY_API_KEY` or `~/.config/chtsht/secrets.toml`), **0xdf**, **Wikipedia**, **Google**, **DuckDuckGo**, and **GitHub**, fused with RRF and cached in an LRU cache. Opening any live hit fetches clean Markdown and auto-indexes it offline.
+- **Real-Time Live Web Search + Auto-Indexing:** Every normal search automatically displays offline guides alongside a dedicated **`Web Live`** pane at the bottom featuring **`[Tavily]`**, **`[Reddit]`** (with native thread + comment reader), **`[X]`**, **`[0xdf]`**, **`[Wiki]`**, **`[DDG]`**, and **`[GitHub]`**, fused with RRF and cached in an LRU cache. Opening any live hit fetches clean Markdown + images and auto-indexes it offline.
 - **ADHD-Friendly, Low-Clutter TUI:**
   - Google-style centered Home search screen with silent background sync (6h cooldown + `--offline` mode).
   - **Zen Focus Mode (`f`)**: hides sidebars and centers prose in a calm 98-column reading view.
   - **4 eye-friendly CLI themes (`T`)**: Tokyo Night, Catppuccin Mocha, Gruvbox Dark, Nord.
-  - **Full mouse controls**: click any code block to copy with variable substitution, click any reference (`↗`) to open in browser (right-click to fetch inside `chtsht`), click chips/topics/results/outline/bookmarks, hover-aware scrolling.
+  - **Full mouse controls**: click any code block to copy with variable substitution, click **TOC anchors (`↓`)** to jump straight to that section, click **relative doc links (`→`)** to open linked repo guides, click **external references (`↗`)** to open in browser (right-click to fetch inside `chtsht`), click chips/topics/results/Web Live/outline/bookmarks, hover-aware scrolling.
   - **In-document search (`Ctrl+F`, `n`/`N`)**, **Document Outline (`t`)**, **Bookmarks (`b`/`B`)**, and **Built-in Help (`?`)**.
   - **Full CommonMark + GFM + Inline Images**: syntax-highlighted code blocks (`syntect`), column-aligned Unicode tables, ordered & nested lists, strikethrough, task lists, GitHub/Obsidian callouts (`> [!NOTE]`, `> [!WARNING]`, …), plus **inline terminal image rendering** (`ratatui-image` auto-detecting Kitty, Ghostty, WezTerm, iTerm2, Sixel, or Halfblocks) with a full-resolution **Image Lightbox (`i`)** and offline disk caching.
   - **Self-Updating (`chtsht update`)**: in-place SHA-256 verified upgrades from GitHub Releases (no re-cloning required) with automatic built-in source merging and silent 24h update badge in the TUI.
@@ -113,7 +113,7 @@ chtsht db optimize
 - `cat:<category>` — filter by category (`techniques`, `hacktricks`, `web`, `ad`, `privesc`, `commands`, `ctf-writeups`, `pwn`, `crypto`, `learning`, `docs`, `cli`, `cloud`, `mobile`, `redteam`)
 - `repo:<name>` — filter by source repo (`hacktricks`, `arsenal-ng`, `mitre-attack`, `ctfsearch`, `0xdf-cheatsheets`, `cryptohack-book`, …)
 - `year:<YYYY>` & `type:<type>` — `ctfsearch.com`-style filtering (e.g. `year:2024 type:pwn heap`)
-- `tavily <query>` / `wiki <query>` / `0xdf <query>` — live-search only Tavily, Wikipedia, or 0xdf
+- `tavily <q>` / `reddit <q>` / `r/<sub> <q>` / `x <q>` / `wiki <q>` / `0xdf <q>` — scope live search to a single source (or just search normally for all of them at once)
 - Automatic abbreviation expansion: `sqli`, `privesc`, `xss`, `lfi`, `rfi`, `rce`, `ssrf`, `ssti`, `xxe`, `csrf`, `idor`, `revshell`, `adcs`, `bof`, `rop`, `jwt`, `cmdi`, `deser`
 
 ## Customizing Sources & Live Search APIs

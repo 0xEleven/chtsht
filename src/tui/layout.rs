@@ -589,6 +589,8 @@ fn render_results(
 fn live_source_badge(source: &str, theme: &crate::tui::theme::ThemePalette) -> (&'static str, ratatui::style::Color) {
     match source {
         "Tavily" => ("Tavily", theme.accent),
+        "Reddit" => ("Reddit", theme.danger),
+        "X" => ("X", theme.text),
         "0xdf" => ("0xdf", theme.success),
         "Wikipedia" => ("Wiki", theme.inline_code_fg),
         "Google" => ("Google", theme.accent),
@@ -620,7 +622,7 @@ fn render_web_live(
     if app.live_results.is_empty() {
         let msg = if app.live_searching {
             format!(
-                "{} Searching Tavily, 0xdf, Wiki & GitHub...",
+                "{} Searching Tavily, Reddit, X, 0xdf & GitHub...",
                 spinner_char(app.spinner_tick)
             )
         } else {
@@ -782,14 +784,23 @@ fn render_reader(
                 clip_bottom,
             );
 
-            if !drawn && clip_top == 0 && vis_h >= 1 {
+            if !drawn && vis_h >= 1 {
                 let status = mgr.status_text(&img.cache_key);
-                let hint = format!("│ [{status}]  {}", img.src);
+                let hint = if clip_top > 0 || clip_bottom > 0 {
+                    format!("│ 🖼 [{status}] · scroll fully into view or click/`i` to zoom")
+                } else {
+                    format!("│ [{status}]  {}", img.src)
+                };
+                let hint_y = if clip_top == 0 {
+                    rect.y
+                } else {
+                    rect.y.saturating_add(rect.height / 2)
+                };
                 frame.render_widget(
                     Paragraph::new(hint).style(theme.muted_style()),
                     Rect {
                         x: text_area.x,
-                        y: rect.y,
+                        y: hint_y,
                         width: text_area.width,
                         height: 1,
                     },

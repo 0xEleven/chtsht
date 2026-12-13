@@ -38,6 +38,14 @@ pub async fn fetch_url(client: &Client, raw_url: &str) -> Result<FetchedPage> {
         )));
     }
 
+    // Specialized clean Markdown fetchers for JS-heavy social threads (Reddit & X/Twitter)
+    if let Some(page) = try_fetch_reddit_thread(client, &parsed).await {
+        return Ok(page);
+    }
+    if let Some(page) = try_fetch_x_post(client, &parsed).await {
+        return Ok(page);
+    }
+
     let mut response = client.get(parsed.clone()).send().await?.error_for_status()?;
     let content_type = response
         .headers()
@@ -192,6 +200,192 @@ fn sanitize_yaml_scalar(raw: &str) -> String {
         .replace(['\r', '\n'], " ")
         .trim()
         .to_string()
+}
+
+/// Fetch a Reddit thread via its official JSON endpoint (`<url>.json?raw_json=1`) and render
+/// the post body + top comments as clean Markdown (much cleaner than Reddit's JS SPA HTML).
+async fn try_fetch_reddit_thread(client: &Client, url: &Url) -> Option<FetchedPage> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    if !(host == "reddit.com" || host.ends_with(".reddit.com")) {
+        return None;
+    }
+    if !url.path().contains("/comments/") {
+        return None;
+    }
+
+    let clean_path = url.path().trim_end_matches('/');
+    let json_url = format!("https://www.reddit.com{clean_path}.json?raw_json=1&limit=15");
+    let body = client
+        .get(&json_url)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+
+    let listings: Vec<serde_json::Value> = serde_json::from_str(&body).ok()?;
+    let post = listings
+        .first()?
+        .pointer("/data/children/0/data")?;
+
+    let title = post
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Reddit Thread")
+        .trim()
+        .to_string();
+    let sub = post
+        .get("subreddit_name_prefixed")
+        .and_then(|v| v.as_str())
+        .unwrap_or("r/reddit");
+    let author = post
+        .get("author")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let score = post.get("score").and_then(|v| v.as_i64()).unwrap_or(0);
+    let selftext = post
+        .get("selftext")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let ext_url = post.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+
+    let mut md = format!(
+        "# {title}\n\n> Source: {url}\n> {sub} · u/{author} · {score} upvotes\n\n"
+    );
+    if !selftext.is_empty() {
+        md.push_str(selftext);
+        md.push_str("\n\n");
+    } else if !ext_url.is_empty() && !ext_url.contains("reddit.com") {
+        let lower = ext_url.to_ascii_lowercase();
+        if lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".gif")
+        {
+            md.push_str(&format!("![{title}]({ext_url})\n\n"));
+        } else {
+            md.push_str(&format!("External Link: [{ext_url}]({ext_url})\n\n"));
+        }
+    }
+
+    if let Some(comments) = listings
+        .get(1)
+        .and_then(|v| v.pointer("/data/children"))
+        .and_then(|v| v.as_array())
+    {
+        let mut pushed_header = false;
+        for c in comments.iter().take(12) {
+            let Some(cd) = c.get("data") else {
+                continue;
+            };
+            let c_body = cd
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if c_body.is_empty() || c_body == "[deleted]" || c_body == "[removed]" {
+                continue;
+            }
+            if !pushed_header {
+                md.push_str("## Top Comments\n\n");
+                pushed_header = true;
+            }
+            let c_author = cd
+                .get("author")
+                .and_then(|v| v.as_str())
+                .unwrap_or("user");
+            let c_score = cd.get("score").and_then(|v| v.as_i64()).unwrap_or(0);
+            md.push_str(&format!("### u/{c_author} ({c_score}↑)\n\n{c_body}\n\n"));
+        }
+    }
+
+    Some(FetchedPage {
+        url: url.to_string(),
+        title,
+        markdown: md,
+        saved_path: None,
+    })
+}
+
+/// Fetch an X / Twitter status post cleanly via the public FixTweet JSON API (`api.fxtwitter.com`).
+async fn try_fetch_x_post(client: &Client, url: &Url) -> Option<FetchedPage> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    if !matches!(
+        host.as_str(),
+        "x.com" | "www.x.com" | "twitter.com" | "www.twitter.com" | "mobile.twitter.com"
+    ) {
+        return None;
+    }
+    let segs: Vec<&str> = url
+        .path_segments()
+        .map(|s| s.filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    if segs.len() < 3 || segs[1] != "status" {
+        return None;
+    }
+    let user = segs[0];
+    let status_id = segs[2];
+    if !status_id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+
+    let api_url = format!("https://api.fxtwitter.com/{user}/status/{status_id}");
+    let body = client
+        .get(&api_url)
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+
+    let json: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let tweet = json.get("tweet")?;
+    let text = tweet.get("text").and_then(|v| v.as_str())?.trim();
+    let author_name = tweet
+        .pointer("/author/name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(user);
+    let screen_name = tweet
+        .pointer("/author/screen_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(user);
+    let likes = tweet.get("likes").and_then(|v| v.as_i64()).unwrap_or(0);
+    let retweets = tweet.get("retweets").and_then(|v| v.as_i64()).unwrap_or(0);
+
+    let title = format!("@{screen_name} on X");
+    let mut md = format!(
+        "# {author_name} (@{screen_name})\n\n> Source: {url}\n> {likes} likes · {retweets} reposts\n\n{text}\n\n"
+    );
+
+    if let Some(photos) = tweet
+        .pointer("/media/photos")
+        .and_then(|v| v.as_array())
+    {
+        for (i, photo) in photos.iter().enumerate() {
+            if let Some(img_url) = photo.get("url").and_then(|v| v.as_str()) {
+                md.push_str(&format!("![Image {}]({img_url})\n\n", i + 1));
+            }
+        }
+    }
+
+    Some(FetchedPage {
+        url: url.to_string(),
+        title,
+        markdown: md,
+        saved_path: None,
+    })
 }
 
 fn select_first_text(doc: &Html, selector_str: &str) -> Option<String> {

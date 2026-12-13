@@ -10,14 +10,26 @@ use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
 /// Number of vertical terminal rows reserved for each inline image preview inside the Reader.
-pub const INLINE_IMAGE_ROWS: usize = 14;
+pub const INLINE_IMAGE_ROWS: usize = 12;
 
-/// A clickable hyperlink/reference tracked at its exact visual line in the Reader.
+/// Classification of a clickable link inside the Markdown Reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    /// External `http://` or `https://` URL (opens in browser / right-click fetches in-app).
+    External,
+    /// In-document `#section` Table of Contents anchor (jumps straight to heading).
+    Anchor,
+    /// Relative Markdown/doc link inside the same repository (e.g. `./foo.md` or `../bar/README.md`).
+    RelativeDoc,
+}
+
+/// A clickable hyperlink, TOC anchor, or internal doc reference tracked at its exact visual line.
 #[derive(Debug, Clone)]
 pub struct RenderedLink {
     pub line: usize,
     pub label: String,
     pub url: String,
+    pub kind: LinkKind,
 }
 
 /// A rendered fenced/indented code block tracked by its exact visual line span for one-click copy.
@@ -95,7 +107,7 @@ impl MarkdownRenderer {
         let parser = Parser::new_ext(markdown, options);
         let mut lines: Vec<Line<'static>> = Vec::new();
         let mut current_spans: Vec<Span<'static>> = Vec::new();
-        let mut pending_links: Vec<(String, String)> = Vec::new();
+        let mut pending_links: Vec<(String, String, LinkKind)> = Vec::new();
         let mut links: Vec<RenderedLink> = Vec::new();
         let mut code_blocks: Vec<RenderedCodeBlock> = Vec::new();
         let mut headings: Vec<RenderedHeading> = Vec::new();
@@ -109,7 +121,7 @@ impl MarkdownRenderer {
         let mut quote_check_callout = false;
         let mut list_stack: Vec<Option<u64>> = Vec::new();
 
-        let mut active_link_url: Option<String> = None;
+        let mut active_link: Option<(String, LinkKind)> = None;
         let mut active_link_label = String::new();
 
         let mut active_image_src: Option<String> = None;
@@ -129,7 +141,7 @@ impl MarkdownRenderer {
 
         let flush_line = |lines: &mut Vec<Line<'static>>,
                           spans: &mut Vec<Span<'static>>,
-                          pending_links: &mut Vec<(String, String)>,
+                          pending_links: &mut Vec<(String, String, LinkKind)>,
                           links: &mut Vec<RenderedLink>,
                           quote: bool,
                           bar_color: Color| {
@@ -143,7 +155,7 @@ impl MarkdownRenderer {
             let end_visual_line = start_visual_line + wrapped.len().saturating_sub(1);
             lines.extend(wrapped);
 
-            for (label, url) in pending_links.drain(..) {
+            for (label, url, kind) in pending_links.drain(..) {
                 let matched_line = (start_visual_line..=end_visual_line)
                     .find(|&ln| {
                         let line_txt: String =
@@ -155,6 +167,7 @@ impl MarkdownRenderer {
                     line: matched_line,
                     label,
                     url,
+                    kind,
                 });
             }
         };
@@ -383,26 +396,50 @@ impl MarkdownRenderer {
                     style_stack.pop();
                 }
                 Event::Start(Tag::Link { dest_url, .. }) => {
+                    let url_str = dest_url.into_string().trim().to_string();
+                    let lower = url_str.to_ascii_lowercase();
+                    let kind = if lower.starts_with("http://") || lower.starts_with("https://") {
+                        Some(LinkKind::External)
+                    } else if url_str.starts_with('#') && url_str.len() > 1 {
+                        Some(LinkKind::Anchor)
+                    } else if !url_str.is_empty()
+                        && !lower.starts_with("mailto:")
+                        && !lower.starts_with("javascript:")
+                        && !lower.starts_with("data:")
+                    {
+                        Some(LinkKind::RelativeDoc)
+                    } else {
+                        None
+                    };
+                    let color = match kind {
+                        Some(LinkKind::Anchor) => theme.secondary,
+                        Some(LinkKind::RelativeDoc) => theme.inline_code_fg,
+                        _ => theme.accent,
+                    };
                     let cur = Style::default()
-                        .fg(theme.accent)
+                        .fg(color)
                         .add_modifier(Modifier::UNDERLINED);
                     style_stack.push(cur);
-                    let url_str = dest_url.into_string();
-                    if url_str.starts_with("http://") || url_str.starts_with("https://") {
-                        active_link_url = Some(url_str);
+                    if let Some(k) = kind {
+                        active_link = Some((url_str, k));
                         active_link_label.clear();
                     }
                 }
                 Event::End(TagEnd::Link) => {
                     style_stack.pop();
-                    if let Some(url) = active_link_url.take() {
+                    if let Some((url, kind)) = active_link.take() {
                         let label = if active_link_label.trim().is_empty() {
                             url.clone()
                         } else {
                             active_link_label.trim().to_string()
                         };
-                        pending_links.push((label, url));
-                        current_spans.push(Span::styled("↗", Style::default().fg(theme.accent)));
+                        let (glyph, color) = match kind {
+                            LinkKind::External => ("↗", theme.accent),
+                            LinkKind::Anchor => ("↓", theme.secondary),
+                            LinkKind::RelativeDoc => ("→", theme.inline_code_fg),
+                        };
+                        pending_links.push((label, url, kind));
+                        current_spans.push(Span::styled(glyph, Style::default().fg(color)));
                         active_link_label.clear();
                     }
                 }
@@ -560,7 +597,7 @@ impl MarkdownRenderer {
                             heading_buf.push_str(&text_str);
                         }
 
-                        if active_link_url.is_some() {
+                        if active_link.is_some() {
                             active_link_label.push_str(&text_str);
                         } else {
                             for token in text_str.split_whitespace() {
@@ -570,7 +607,11 @@ impl MarkdownRenderer {
                                 if (clean.starts_with("https://") || clean.starts_with("http://"))
                                     && clean.len() > 10
                                 {
-                                    pending_links.push((clean.to_string(), clean.to_string()));
+                                    pending_links.push((
+                                        clean.to_string(),
+                                        clean.to_string(),
+                                        LinkKind::External,
+                                    ));
                                 }
                             }
                         }
@@ -1302,6 +1343,102 @@ fn current_style(stack: &[Style], theme: &ThemePalette) -> Style {
         .unwrap_or_else(|| Style::default().fg(theme.text))
 }
 
+/// Convert a Markdown heading into a GitHub/GitBook/MkDocs-compatible anchor slug.
+pub fn slugify_heading(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_dash = false;
+    for ch in text.trim().chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_dash = false;
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+/// Match a Markdown `#anchor` link (plus optional link label) to the target heading in the document.
+pub fn find_heading_for_anchor<'a>(
+    headings: &'a [RenderedHeading],
+    anchor: &str,
+    label: &str,
+) -> Option<&'a RenderedHeading> {
+    let raw_anchor = anchor.trim().trim_start_matches('#');
+    let decoded = percent_decode_simple(raw_anchor);
+    let target_slug = slugify_heading(&decoded);
+    let label_slug = slugify_heading(label);
+
+    if target_slug.is_empty() && label_slug.is_empty() {
+        return None;
+    }
+
+    // 1. Exact GitHub-style slug match
+    if let Some(h) = headings
+        .iter()
+        .find(|h| slugify_heading(&h.text) == target_slug)
+    {
+        return Some(h);
+    }
+
+    // 2. Match ignoring GitHub's duplicate `-1` / `-2` suffix
+    if let Some((stem, suffix)) = target_slug.rsplit_once('-') {
+        if !stem.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+            if let Some(h) = headings.iter().find(|h| slugify_heading(&h.text) == stem) {
+                return Some(h);
+            }
+        }
+    }
+
+    // 3. Exact match on link label slug
+    if !label_slug.is_empty() {
+        if let Some(h) = headings
+            .iter()
+            .find(|h| slugify_heading(&h.text) == label_slug)
+        {
+            return Some(h);
+        }
+    }
+
+    // 4. Compact alphanumeric match (handles emoji/symbol differences)
+    let compact = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let target_compact = compact(&decoded);
+    let label_compact = compact(label);
+    headings.iter().find(|h| {
+        let hc = compact(&h.text);
+        (!target_compact.is_empty() && (hc == target_compact || hc.contains(&target_compact)))
+            || (!label_compact.is_empty() && (hc == label_compact || hc.contains(&label_compact)))
+    })
+}
+
+fn percent_decode_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn heading_to_u8(level: HeadingLevel) -> u8 {
     match level {
         HeadingLevel::H1 => 1,
@@ -1367,5 +1504,31 @@ echo "hello"
         assert!(full_text.contains("▲ WARNING"));
         assert!(full_text.contains("┌"));
         assert!(full_text.contains("impacket"));
+    }
+
+    #[test]
+    fn tracks_toc_anchors_and_relative_doc_links() {
+        let renderer = MarkdownRenderer::new();
+        let theme = ThemeKind::TokyoNight.palette();
+        let md = r#"# Summary
+
+- [Union Based SQLi](#union-based-sqli)
+- [Blind Techniques](./Blind/README.md)
+
+## Union Based SQLi
+
+Details here.
+"#;
+        let doc = renderer.render_with_meta(md, &theme, 80, None, false);
+        assert_eq!(doc.links.len(), 2);
+        assert_eq!(doc.links[0].kind, LinkKind::Anchor);
+        assert_eq!(doc.links[0].url, "#union-based-sqli");
+        assert_eq!(doc.links[1].kind, LinkKind::RelativeDoc);
+        assert_eq!(doc.links[1].url, "./Blind/README.md");
+
+        let target =
+            find_heading_for_anchor(&doc.headings, &doc.links[0].url, &doc.links[0].label)
+                .expect("should match heading");
+        assert_eq!(target.text, "Union Based SQLi");
     }
 }
