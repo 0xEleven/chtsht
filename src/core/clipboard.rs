@@ -55,6 +55,47 @@ pub fn copy_to_clipboard(text: &str) -> Result<CopyBackend> {
     Ok(CopyBackend::Osc52)
 }
 
+/// Read plain text from the system clipboard (`arboard` -> `wl-paste` -> `xclip` -> `xsel` -> `pbpaste`).
+pub fn read_from_clipboard() -> Result<String> {
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        if let Ok(txt) = cb.get_text() {
+            if !txt.is_empty() {
+                return Ok(txt);
+            }
+        }
+    }
+
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-paste", &["-n"]),
+        ("xclip", &["-selection", "clipboard", "-o"]),
+        ("xsel", &["--clipboard", "--output"]),
+        ("pbpaste", &[]),
+    ];
+
+    for (bin, args) in candidates {
+        if *bin == "wl-paste" && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            continue;
+        }
+        if let Ok(out) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                if !text.is_empty() {
+                    return Ok(text);
+                }
+            }
+        }
+    }
+
+    Err(ChtshtError::Clipboard(
+        "Clipboard is empty or unavailable".to_string(),
+    ))
+}
+
 fn try_pipe_to_command(bin: &str, args: &[&str], text: &str) -> bool {
     let Ok(mut child) = Command::new(bin)
         .args(args)

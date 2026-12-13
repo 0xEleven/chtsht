@@ -1,5 +1,5 @@
 use crate::config::{AppPaths, RuntimeVars};
-use crate::core::clipboard::copy_to_clipboard;
+use crate::core::clipboard::{copy_to_clipboard, read_from_clipboard};
 use crate::core::crawler::crawl_feeds;
 use crate::core::extractor::{extract_code_blocks, inject_variables};
 use crate::core::fetcher::{build_http_client, fetch_url, save_fetched_page};
@@ -20,7 +20,7 @@ use crate::tui::images::{
     ResolvedImageSource, MAX_CONCURRENT_IMAGE_JOBS,
 };
 use crate::tui::layout::draw;
-use crate::tui::modals::{ActiveModal, VarEditState};
+use crate::tui::modals::{ActiveModal, ContextAction, ContextMenuItem, VarEditState};
 use crate::tui::renderer::{
     find_heading_for_anchor, LinkKind, MarkdownRenderer, RenderedCodeBlock, RenderedHeading,
     RenderedImage, RenderedLink, INLINE_IMAGE_ROWS,
@@ -1247,6 +1247,259 @@ impl AppState {
         };
     }
 
+    fn open_context_menu_at(&mut self, col: u16, row: u16, regions: &LayoutRegions) {
+        let mut items: Vec<ContextMenuItem> = Vec::new();
+
+        if rect_contains(regions.search_bar, col, row) {
+            items.push(ContextMenuItem {
+                label: "Paste".to_string(),
+                action: ContextAction::PasteSearch,
+            });
+            if !self.query.is_empty() {
+                items.push(ContextMenuItem {
+                    label: "Copy Query".to_string(),
+                    action: ContextAction::CopyText {
+                        label: "search query".to_string(),
+                        text: self.query.clone(),
+                    },
+                });
+                items.push(ContextMenuItem {
+                    label: "Clear Search".to_string(),
+                    action: ContextAction::ClearSearch,
+                });
+            }
+        } else if self.screen == ScreenMode::Workspace
+            && !self.reader_fullscreen
+            && rect_contains(regions.web_live, col, row)
+        {
+            let inner_y = row.saturating_sub(regions.web_live.y.saturating_add(1)) as usize;
+            let idx = regions.web_live_offset + (inner_y / 2);
+            if let Some(live) = self.live_results.get(idx).cloned() {
+                self.focus = FocusPane::WebLive;
+                self.selected_live = idx;
+                items.push(ContextMenuItem {
+                    label: "Fetch & Open".to_string(),
+                    action: ContextAction::OpenWebLive {
+                        title: live.title.clone(),
+                        url: live.url.clone(),
+                        guided: false,
+                    },
+                });
+                items.push(ContextMenuItem {
+                    label: "Guided Mode (G)".to_string(),
+                    action: ContextAction::OpenWebLive {
+                        title: live.title.clone(),
+                        url: live.url.clone(),
+                        guided: true,
+                    },
+                });
+                items.push(ContextMenuItem {
+                    label: "Copy URL".to_string(),
+                    action: ContextAction::CopyText {
+                        label: "URL".to_string(),
+                        text: live.url.clone(),
+                    },
+                });
+                items.push(ContextMenuItem {
+                    label: "Open in Browser".to_string(),
+                    action: ContextAction::OpenUrl(live.url),
+                });
+            }
+        } else if self.screen == ScreenMode::Workspace
+            && !self.reader_fullscreen
+            && rect_contains(regions.results, col, row)
+        {
+            let inner_y = row.saturating_sub(regions.results.y.saturating_add(1)) as usize;
+            let idx = regions.results_offset + (inner_y / 2);
+            if let Some(hit) = self.results.get(idx).cloned() {
+                self.focus = FocusPane::Results;
+                self.selected_result = idx;
+                items.push(ContextMenuItem {
+                    label: "Open Guide".to_string(),
+                    action: ContextAction::OpenLocalDoc(hit.id),
+                });
+                items.push(ContextMenuItem {
+                    label: "Guided Mode (G)".to_string(),
+                    action: ContextAction::OpenGuided,
+                });
+                items.push(ContextMenuItem {
+                    label: "Copy Title".to_string(),
+                    action: ContextAction::CopyText {
+                        label: "title".to_string(),
+                        text: hit.title,
+                    },
+                });
+                items.push(ContextMenuItem {
+                    label: "Toggle Bookmark".to_string(),
+                    action: ContextAction::ToggleBookmark,
+                });
+            }
+        } else if self.screen == ScreenMode::Workspace && rect_contains(regions.reader, col, row) {
+            self.focus = FocusPane::Reader;
+            if rect_contains(regions.reader_text, col, row) {
+                let inner_y = row.saturating_sub(regions.reader_text.y) as usize;
+                let doc_line = self.reader_scroll as usize + inner_y;
+
+                if let Some(block) = self
+                    .rendered_code_blocks
+                    .iter()
+                    .find(|b| doc_line >= b.start_line && doc_line <= b.end_line)
+                    .cloned()
+                {
+                    let filled = inject_variables(&block.raw_code, &self.vars.vars);
+                    items.push(ContextMenuItem {
+                        label: format!("Copy [{}] Code", block.language),
+                        action: ContextAction::CopyText {
+                            label: format!("[{}] code", block.language),
+                            text: filled,
+                        },
+                    });
+                } else if let Some(link) = self
+                    .rendered_links
+                    .iter()
+                    .find(|l| l.line == doc_line && l.kind == LinkKind::External)
+                    .cloned()
+                {
+                    items.push(ContextMenuItem {
+                        label: "Fetch In-App".to_string(),
+                        action: ContextAction::FetchUrlInApp(link.url.clone()),
+                    });
+                    items.push(ContextMenuItem {
+                        label: "Copy Link URL".to_string(),
+                        action: ContextAction::CopyText {
+                            label: "link URL".to_string(),
+                            text: link.url.clone(),
+                        },
+                    });
+                    items.push(ContextMenuItem {
+                        label: "Open in Browser".to_string(),
+                        action: ContextAction::OpenUrl(link.url),
+                    });
+                } else if let Some((img_idx, _)) = self
+                    .rendered_images
+                    .iter()
+                    .enumerate()
+                    .find(|(_, img)| doc_line >= img.start_line && doc_line <= img.end_line)
+                {
+                    items.push(ContextMenuItem {
+                        label: "Zoom Image".to_string(),
+                        action: ContextAction::OpenImage(img_idx),
+                    });
+                } else if let Some(doc) = &self.active_doc {
+                    items.push(ContextMenuItem {
+                        label: "Copy Markdown".to_string(),
+                        action: ContextAction::CopyText {
+                            label: "guide Markdown".to_string(),
+                            text: doc.normalized.clone(),
+                        },
+                    });
+                }
+            }
+
+            items.push(ContextMenuItem {
+                label: "Guided Mode (G)".to_string(),
+                action: ContextAction::OpenGuided,
+            });
+            items.push(ContextMenuItem {
+                label: if self.active_doc_bookmarked {
+                    "Remove Bookmark".to_string()
+                } else {
+                    "Bookmark Guide".to_string()
+                },
+                action: ContextAction::ToggleBookmark,
+            });
+            items.push(ContextMenuItem {
+                label: "Find in Doc".to_string(),
+                action: ContextAction::FindInDoc,
+            });
+        } else {
+            items.push(ContextMenuItem {
+                label: "Paste to Search".to_string(),
+                action: ContextAction::PasteSearch,
+            });
+        }
+
+        if !items.is_empty() {
+            self.modal = ActiveModal::ContextMenu {
+                x: col,
+                y: row,
+                items,
+                selected: 0,
+            };
+        }
+    }
+
+    fn execute_context_action(&mut self, action: ContextAction) {
+        match action {
+            ContextAction::PasteSearch => match read_from_clipboard() {
+                Ok(text) => {
+                    let clean = text
+                        .replace(['\r', '\n'], " ")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !clean.is_empty() {
+                        self.query.push_str(&clean);
+                        if self.screen == ScreenMode::Home {
+                            let q = self.query.clone();
+                            self.run_query_in_workspace(q);
+                        } else {
+                            self.focus = FocusPane::Search;
+                            self.spawn_search();
+                            self.schedule_inline_live_search();
+                        }
+                        self.status_message = "Pasted from clipboard".to_string();
+                    }
+                }
+                Err(err) => {
+                    self.status_message = format!("Paste error: {err}");
+                }
+            },
+            ContextAction::CopyText { label, text } => match copy_to_clipboard(&text) {
+                Ok(_) => {
+                    self.status_message = format!("Copied {label} to clipboard");
+                }
+                Err(err) => {
+                    self.status_message = format!("Clipboard error: {err}");
+                }
+            },
+            ContextAction::ClearSearch => {
+                self.query.clear();
+                self.live_results.clear();
+                self.focus = FocusPane::Search;
+                self.spawn_search();
+            }
+            ContextAction::OpenGuided => self.launch_guided_mode(),
+            ContextAction::OpenUrl(url) => match open_url_in_browser(&url) {
+                Ok(()) => self.status_message = format!("Opened: {url}"),
+                Err(err) => self.status_message = format!("Open error: {err}"),
+            },
+            ContextAction::FetchUrlInApp(url) => {
+                self.status_message = format!("Fetching & indexing {url}...");
+                self.spawn_fetch_url(url, true);
+            }
+            ContextAction::OpenImage(idx) => self.open_image_viewer(idx),
+            ContextAction::ToggleBookmark => self.toggle_active_bookmark(),
+            ContextAction::FindInDoc => {
+                self.in_doc_find_active = true;
+                self.focus = FocusPane::Reader;
+            }
+            ContextAction::OpenLocalDoc(doc_id) => {
+                self.spawn_load_document(doc_id);
+                self.focus = FocusPane::Reader;
+            }
+            ContextAction::OpenWebLive { title, url, guided } => {
+                self.open_guided_on_fetch = guided;
+                self.status_message = if guided {
+                    format!("Fetching {title} into Guided Mode (zero spoilers)...")
+                } else {
+                    format!("Fetching & indexing {title}...")
+                };
+                self.spawn_fetch_url(url, true);
+            }
+        }
+    }
+
     fn execute_status_action(&mut self, action: StatusAction) {
         match action {
             StatusAction::Search => {
@@ -1448,22 +1701,9 @@ impl AppState {
             return;
         }
 
-        // Right-click on a link in Reader fetches & auto-indexes it right inside chtsht!
-        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right))
-            && self.screen == ScreenMode::Workspace
-            && rect_contains(regions.reader_text, col, row)
-        {
-            let inner_y = row.saturating_sub(regions.reader_text.y) as usize;
-            let doc_line = self.reader_scroll as usize + inner_y;
-            if let Some(link) = self
-                .rendered_links
-                .iter()
-                .find(|l| l.line == doc_line && l.kind == LinkKind::External)
-                .cloned()
-            {
-                self.status_message = format!("Fetching & indexing {}...", link.url);
-                self.spawn_fetch_url(link.url, true);
-            }
+        // Right-click opens a compact, context-aware floating menu (Copy, Paste, Guided Mode, etc.)
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
+            self.open_context_menu_at(col, row, &regions);
             return;
         }
 
@@ -1521,9 +1761,45 @@ impl AppState {
             return;
         };
         if !rect_contains(rect, mouse.column, mouse.row) {
+            if matches!(self.modal, ActiveModal::ContextMenu { .. })
+                && matches!(
+                    mouse.kind,
+                    MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+                )
+            {
+                self.modal = ActiveModal::None;
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
+                    let regions = self.regions.borrow().clone();
+                    self.open_context_menu_at(mouse.column, mouse.row, &regions);
+                }
+            }
             return;
         }
         let rel_y = mouse.row.saturating_sub(rect.y) as usize;
+        if let ActiveModal::ContextMenu {
+            items, selected, ..
+        } = &mut self.modal
+        {
+            if items.is_empty() {
+                self.modal = ActiveModal::None;
+                return;
+            }
+            match mouse.kind {
+                MouseEventKind::ScrollDown => {
+                    *selected = (*selected + 1) % items.len();
+                }
+                MouseEventKind::ScrollUp => {
+                    *selected = (*selected + items.len() - 1) % items.len();
+                }
+                MouseEventKind::Down(MouseButton::Left) if list_offset + rel_y < items.len() => {
+                    let action = items[list_offset + rel_y].action.clone();
+                    self.modal = ActiveModal::None;
+                    self.execute_context_action(action);
+                }
+                _ => {}
+            }
+            return;
+        }
         match &mut self.modal {
             ActiveModal::LiveSearch {
                 results,
@@ -2800,6 +3076,43 @@ impl AppState {
                 _ => {
                     self.modal = ActiveModal::GuidedMode { session };
                 }
+            },
+            ActiveModal::ContextMenu {
+                x,
+                y,
+                items,
+                mut selected,
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !items.is_empty() {
+                        selected = (selected + 1) % items.len();
+                    }
+                    self.modal = ActiveModal::ContextMenu {
+                        x,
+                        y,
+                        items,
+                        selected,
+                    };
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if !items.is_empty() {
+                        selected = (selected + items.len() - 1) % items.len();
+                    }
+                    self.modal = ActiveModal::ContextMenu {
+                        x,
+                        y,
+                        items,
+                        selected,
+                    };
+                }
+                KeyCode::Enter => {
+                    if let Some(item) = items.get(selected) {
+                        let action = item.action.clone();
+                        self.execute_context_action(action);
+                    }
+                }
+                _ => {}
             },
             ActiveModal::Help => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {}

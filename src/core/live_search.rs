@@ -108,23 +108,16 @@ pub async fn live_web_search(
     }
 
     let oxdf_limit = (limit / 2).clamp(6, 12);
-    let writeup_ddg_query = if trimmed.to_ascii_lowercase().contains("writeup")
-        || trimmed.to_ascii_lowercase().contains("walkthrough")
-    {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed} writeup OR walkthrough OR ctf")
-    };
-    let (tavily_res, reddit_res, x_res, oxdf_res, wiki_res, google_res, ddg_res, ddg_wu_res, gh_res) =
+    let tavily_query = enrich_security_web_query(trimmed);
+    let (tavily_res, reddit_res, x_res, oxdf_res, wiki_res, google_res, ddg_res, gh_res) =
         tokio::join!(
-            search_tavily(client, trimmed, limit.min(18)),
+            search_tavily(client, &tavily_query, limit.min(18)),
             search_reddit(client, trimmed, None, limit.min(8)),
-            search_x(client, trimmed, limit.min(8)),
+            search_x(client, &tavily_query, limit.min(8)),
             search_0xdf(client, trimmed, oxdf_limit),
             search_wikipedia(client, trimmed, limit.min(8)),
             search_google(client, trimmed, limit.min(8)),
-            search_duckduckgo_html(client, trimmed, limit.min(15)),
-            search_duckduckgo_html(client, &writeup_ddg_query, limit.min(12)),
+            search_duckduckgo_html(client, trimmed, limit.min(12)),
             search_github_repos(client, trimmed, limit.min(12))
         );
 
@@ -170,16 +163,13 @@ pub async fn live_web_search(
             Vec::new()
         }
     };
-    let mut ddg_items = match ddg_res {
+    let ddg_items = match ddg_res {
         Ok(items) => items,
         Err(err) => {
             debug!(error = %err, "DuckDuckGo live search failed");
             Vec::new()
         }
     };
-    if let Ok(wu_items) = ddg_wu_res {
-        ddg_items.extend(wu_items);
-    }
     let gh_items = match gh_res {
         Ok(items) => items,
         Err(err) => {
@@ -360,6 +350,50 @@ struct TavilySearchRequest<'a> {
     include_answer: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     include_domains: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exclude_domains: Vec<&'a str>,
+}
+
+/// Expand short security abbreviations and add subtle cybersecurity/CTF intent for Tavily & X
+/// so queries like `sqli` or `Free services` return security writeups instead of corporate SaaS/LinkedIn pages.
+fn enrich_security_web_query(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let expanded = match lower.as_str() {
+        "sqli" => "SQL injection cybersecurity pentest",
+        "xss" => "cross site scripting XSS cybersecurity pentest",
+        "privesc" => "privilege escalation linux windows pentest",
+        "lfi" => "local file inclusion LFI pentest",
+        "rfi" => "remote file inclusion RFI pentest",
+        "rce" => "remote code execution RCE exploit",
+        "ssrf" => "server side request forgery SSRF pentest",
+        "ssti" => "server side template injection SSTI pentest",
+        "xxe" => "XML external entity XXE pentest",
+        "csrf" => "cross site request forgery CSRF pentest",
+        "idor" | "bola" => "IDOR BOLA broken object level authorization pentest",
+        "adcs" => "Active Directory Certificate Services ADCS pentest",
+        "bof" => "buffer overflow binary exploitation",
+        "rop" => "return oriented programming ROP binary exploitation",
+        "jwt" => "JSON Web Token JWT vulnerability pentest",
+        "revshell" => "reverse shell pentest cheatsheet",
+        _ => "",
+    };
+    if !expanded.is_empty() {
+        return expanded.to_string();
+    }
+
+    let security_markers = [
+        "ctf", "htb", "hackthebox", "writeup", "walkthrough", "pentest", "exploit", "cve-",
+        "hacktricks", "owasp", "kerberoast", "adcs", "bloodhound", "injection", "bypass",
+        "privesc", "malware", "forensics", "reverse", "pwn", "payload", "vulnerability",
+        "security", "cyber", "apocalypse", "picoctf", "thm", "tryhackme", "burp", "nmap",
+        "metasploit", "impacket", "shells", "xss", "sqli", "ssrf", "ssti", "lfi", "xxe",
+    ];
+    if security_markers.iter().any(|m| lower.contains(m)) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed} cybersecurity OR ctf OR writeup")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -432,6 +466,20 @@ async fn search_tavily_domains(
         return Ok(Vec::new());
     };
 
+    let exclude_domains = if domains.is_empty() {
+        vec![
+            "linkedin.com",
+            "rocketreach.co",
+            "zoominfo.com",
+            "crunchbase.com",
+            "glassdoor.com",
+            "indeed.com",
+            "pinterest.com",
+        ]
+    } else {
+        Vec::new()
+    };
+
     let payload = TavilySearchRequest {
         query,
         search_depth: "basic",
@@ -439,6 +487,7 @@ async fn search_tavily_domains(
         max_results: limit.clamp(1, 20),
         include_answer: false,
         include_domains: domains.to_vec(),
+        exclude_domains,
     };
     let body = serde_json::to_string(&payload)?;
 
@@ -447,7 +496,7 @@ async fn search_tavily_domains(
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
         .bearer_auth(api_key)
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(6))
         .body(body)
         .send()
         .await?
@@ -581,7 +630,7 @@ async fn search_reddit_json(
     let text = client
         .get(url)
         .header("Accept", "application/json")
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(2))
         .send()
         .await?
         .error_for_status()?
@@ -681,6 +730,7 @@ async fn search_wikipedia(
     let text = client
         .get(url)
         .header("Accept", "application/json")
+        .timeout(Duration::from_secs(4))
         .send()
         .await?
         .error_for_status()?
@@ -1141,6 +1191,7 @@ async fn search_duckduckgo_html(
     let html = client
         .get(url)
         .header("Accept", "text/html,application/xhtml+xml")
+        .timeout(Duration::from_secs(3))
         .send()
         .await?
         .error_for_status()?
@@ -1260,6 +1311,7 @@ async fn search_github_repos(
     let resp = client
         .get(url)
         .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(4))
         .send()
         .await?
         .error_for_status()?

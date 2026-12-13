@@ -21,6 +21,29 @@ pub struct VarEditState {
     pub editing_key: bool,
 }
 
+/// Action triggered by an item in the floating right-click context menu.
+#[derive(Debug, Clone)]
+pub enum ContextAction {
+    PasteSearch,
+    CopyText { label: String, text: String },
+    ClearSearch,
+    OpenGuided,
+    OpenUrl(String),
+    FetchUrlInApp(String),
+    OpenImage(usize),
+    ToggleBookmark,
+    FindInDoc,
+    OpenLocalDoc(i64),
+    OpenWebLive { title: String, url: String, guided: bool },
+}
+
+/// Single entry inside the mouse right-click context menu.
+#[derive(Debug, Clone)]
+pub struct ContextMenuItem {
+    pub label: String,
+    pub action: ContextAction,
+}
+
 /// Active modal overlay state.
 #[derive(Debug, Clone)]
 pub enum ActiveModal {
@@ -72,6 +95,12 @@ pub enum ActiveModal {
     },
     GuidedMode {
         session: Box<GuidedSession>,
+    },
+    ContextMenu {
+        x: u16,
+        y: u16,
+        items: Vec<ContextMenuItem>,
+        selected: usize,
     },
     Help,
 }
@@ -159,6 +188,12 @@ pub fn render_modal(
         ActiveModal::GuidedMode { session } => {
             Some(render_guided_mode_modal(frame, session, theme))
         }
+        ActiveModal::ContextMenu {
+            x,
+            y,
+            items,
+            selected,
+        } => Some(render_context_menu(frame, *x, *y, items, *selected, theme)),
         ActiveModal::Help => {
             render_help_modal(frame, theme);
             None
@@ -1320,6 +1355,65 @@ fn render_guided_mode_modal(
     frame.render_widget(help, root[1]);
 
     (cols[0], list_offset)
+}
+
+fn render_context_menu(
+    frame: &mut Frame,
+    click_x: u16,
+    click_y: u16,
+    items: &[ContextMenuItem],
+    selected: usize,
+    theme: &ThemePalette,
+) -> (Rect, usize) {
+    let screen = frame.area();
+    let max_label_w = items
+        .iter()
+        .map(|it| it.label.chars().count())
+        .max()
+        .unwrap_or(14);
+    let width = ((max_label_w + 6) as u16).clamp(20, 36).min(screen.width);
+    let height = ((items.len() + 2) as u16).clamp(3, 14).min(screen.height);
+
+    let x = click_x.min(screen.width.saturating_sub(width));
+    let y = click_y.min(screen.height.saturating_sub(height));
+    let area = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+
+    frame.render_widget(Clear, area);
+
+    let list_items: Vec<ListItem> = items
+        .iter()
+        .map(|item| {
+            ListItem::new(Line::from(Span::styled(
+                format!(" {}", item.label),
+                Style::default().fg(theme.text),
+            )))
+        })
+        .collect();
+
+    let mut state = ListState::default();
+    if !items.is_empty() {
+        state.select(Some(selected.min(items.len() - 1)));
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(true))
+        .style(Style::default().bg(theme.modal_bg));
+    let inner = block.inner(area);
+
+    let list = List::new(list_items)
+        .block(block)
+        .highlight_style(theme.selected_row())
+        .highlight_symbol("▸");
+    frame.render_stateful_widget(list, area, &mut state);
+
+    (inner, state.offset())
 }
 
 /// Compute a centered rectangle occupying `percent_x` by `percent_y` of `area`.
